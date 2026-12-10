@@ -50,6 +50,11 @@ def main() -> None:
         odds_cmd.extend(["--date", args.date])
 
     run_step("4/5 Dual-Book Two-Way Props Ingress", odds_cmd)
+    ctx_cmd = [PY, "ingestion/update_daily_context.py"]
+    if args.date:
+        ctx_cmd.extend(["--date", args.date])
+    run_step("4.5/5 Daily Injury & Referee Sync", ctx_cmd)
+
     sim_cmd = [PY, "Scripts/run_daily_apex_ev.py", "--side", args.side, "--min-ev", str(args.min_ev)]
     if args.date:
         sim_cmd.extend(["--date", args.date])

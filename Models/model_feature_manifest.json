@@ -1,10 +1,12 @@
 {
-  "trained_at": "2026-12-09 22:55:17",
-  "model_type": "xgb_quantile_v2",
+  "trained_at": "2026-12-10 11:48:44",
+  "model_type": "xgb_quantile_v3",
   "quantiles": [
-    0.15,
+    0.1,
+    0.25,
     0.5,
-    0.85
+    0.75,
+    0.9
   ],
   "features": [
     "IS_HOME",
@@ -39,24 +41,24 @@
   ],
   "validation_metrics": {
     "PTS": {
-      "best_rounds": 163,
-      "val_mae_q50": 4.445,
-      "val_interval_coverage": 0.653
+      "best_rounds": 139,
+      "val_mae_q50": 4.45,
+      "val_interval_coverage": 0.752
     },
     "AST": {
-      "best_rounds": 144,
-      "val_mae_q50": 1.295,
-      "val_interval_coverage": 0.678
+      "best_rounds": 162,
+      "val_mae_q50": 1.291,
+      "val_interval_coverage": 0.782
     },
     "REB": {
-      "best_rounds": 92,
-      "val_mae_q50": 1.858,
-      "val_interval_coverage": 0.67
+      "best_rounds": 116,
+      "val_mae_q50": 1.854,
+      "val_interval_coverage": 0.781
     },
     "FG3M": {
-      "best_rounds": 209,
-      "val_mae_q50": 0.862,
-      "val_interval_coverage": 0.709
+      "best_rounds": 174,
+      "val_mae_q50": 0.858,
+      "val_interval_coverage": 0.782
     }
   }
 }

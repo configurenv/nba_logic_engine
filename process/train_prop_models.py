@@ -34,7 +34,7 @@ INTEL_PATH = LOGS_DIR / "QUANTUM_STABILIZED_INTEL.csv"
 TEAM_STATS_PATH = LOGS_DIR / "League_Advanced_Stats.csv"
 MANIFEST_PATH = MODELS_DIR / "model_feature_manifest.json"
 
-QUANTILES = [0.15, 0.50, 0.85]
+QUANTILES = [0.10, 0.25, 0.50, 0.75, 0.90]
 
 FEATURE_COLUMNS = [
     "IS_HOME",
@@ -227,8 +227,9 @@ def train_quantile_models() -> None:
         )
 
         val_preds = val_bst.predict(xgb.DMatrix(val_split[FEATURE_COLUMNS], feature_names=FEATURE_COLUMNS))
-        mae_q50 = float(np.mean(np.abs(y_va.values - val_preds[:, 1])))
-        cov_70 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, 2])))
+        q_mid = len(QUANTILES) // 2
+        mae_q50 = float(np.mean(np.abs(y_va.values - val_preds[:, q_mid])))
+        cov_70 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, -1])))
         best_rounds = max(25, int(val_bst.best_iteration) + 1)
 
         # Refit on all available 2026-27 games up to yesterday
@@ -250,7 +251,7 @@ def train_quantile_models() -> None:
 
     manifest = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "model_type": "xgb_quantile_v2",
+        "model_type": "xgb_quantile_v3",
         "quantiles": QUANTILES,
         "features": FEATURE_COLUMNS,
         "validation_metrics": metrics_summary,

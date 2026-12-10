@@ -57,9 +57,15 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
         fga_l5 = l5["FGA"].sum()
         efg_l5 = float((l5["FGM"].sum() + 0.5 * l5["FG3M"].sum()) / fga_l5) if fga_l5 > 0 else np.nan
 
+        last_team = (
+            str(grp["TEAM_ABBREVIATION"].dropna().iloc[-1]).strip().upper()
+            if "TEAM_ABBREVIATION" in grp.columns and not grp["TEAM_ABBREVIATION"].dropna().empty
+            else ""
+        )
         records.append(
             {
                 "PLAYER_NAME": player_key,
+                "LAST_TEAM_ABBR": last_team,
                 "GP_LOGS": n_games,
                 "LAST_GAME_DATE": grp["GAME_DATE_DT"].iloc[-1].strftime("%Y-%m-%d"),
                 "MIN_L5": round(float(l5["MIN"].mean()), 2),
@@ -74,6 +80,7 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
                 "AST_L10": round(float(l10["AST"].mean()), 2),
                 "AST_STD_10": round(float(l10["AST"].std(ddof=1)), 2) if len(l10) > 1 else np.nan,
                 "FG3M_L5": round(float(l5["FG3M"].mean()), 2),
+                "FG3M_STD_10": round(float(l10["FG3M"].std(ddof=1)), 2) if len(l10) > 1 else np.nan,
                 "EFG_PCT_L5": round(efg_l5, 4) if not np.isnan(efg_l5) else np.nan,
             }
         )
@@ -113,6 +120,7 @@ def compile_quantum_intel() -> None:
     intel_df["PTS_STABLE"] = pd.to_numeric(df.get("PTS_BASE", 10.0), errors="coerce").fillna(10.0)
     intel_df["AST_STABLE"] = pd.to_numeric(df.get("AST_BASE", 2.0), errors="coerce").fillna(2.0)
     intel_df["REB_STABLE"] = pd.to_numeric(df.get("REB_BASE", 3.0), errors="coerce").fillna(3.0)
+    intel_df["FG3M_STABLE"] = pd.to_numeric(df.get("FG3M_BASE", 1.0), errors="coerce").fillna(1.0)
 
     # Real Kinetic Role Displacement & Friction Displacement Index (Filter 33 / McBride Tax)
     dist_off = pd.to_numeric(df.get("DIST_MILES_OFF_SPEEDDISTANCE", 1.0), errors="coerce").fillna(1.0)
@@ -149,8 +157,13 @@ def compile_quantum_intel() -> None:
         intel_df["GP_LOGS"] = 0
         intel_df["LAST_GAME_DATE"] = ""
 
+    if "LAST_TEAM_ABBR" in intel_df.columns:
+        valid_last = intel_df["LAST_TEAM_ABBR"].fillna("").astype(str).str.strip()
+        intel_df["TEAM_ABBR"] = np.where(valid_last != "", valid_last, intel_df["TEAM_ABBR"])
+        intel_df.drop(columns=["LAST_TEAM_ABBR"], inplace=True)
+
     # Fill rolling fallbacks cleanly for low-sample players
-    for stat, default_std in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75)]:
+    for stat, default_std in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75), ("FG3M", 0.95)]:
         intel_df[f"{stat}_L5"] = intel_df.get(f"{stat}_L5", intel_df[f"{stat}_STABLE"]).fillna(intel_df[f"{stat}_STABLE"])
         intel_df[f"{stat}_L10"] = intel_df.get(f"{stat}_L10", intel_df[f"{stat}_STABLE"]).fillna(intel_df[f"{stat}_STABLE"])
         std_fallback = np.maximum(default_std, intel_df[f"{stat}_STABLE"] * 0.28)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NBA LOGIC ENGINE — UNIFIED QUANTILE APEX SIMULATION & EV ENGINE (V6.0)
+NBA LOGIC ENGINE — UNIFIED QUANTILE APEX SIMULATION & NO-VIG EV ENGINE (V7.0)
 Inputs:
   - Prop Master/hybrid_prop_master.csv
   - Logs/QUANTUM_STABILIZED_INTEL.csv
@@ -8,7 +8,7 @@ Inputs:
   - Logs/Injury_report.csv
   - Logs/Referee_Tracker_V2.csv
   - Models/model_feature_manifest.json
-  - Models/omega_actual_{pts,ast,reb}_brain.json
+  - Models/omega_actual_{pts,ast,reb,fg3m}_brain.json
 Outputs:
   - Logs/Simulations/APEX_SLATE_<DATE>.csv
   - Logs/Simulations/PARLAY_EV_SELECTIONS_<DATE>.csv
@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from nba_api.stats.static import teams as nba_static_teams
-from scipy.stats import skewnorm
+from scipy.stats import nbinom, poisson, skewnorm
 
 try:
     import xgboost as xgb
@@ -120,13 +120,54 @@ def compute_novig_probs(over_odds, under_odds) -> tuple[float | None, float | No
     return p_over, 1.0 - p_over
 
 
-def skew_normal_cdf(target: float, mean: float, std: float, skew: float = 0.0) -> float:
-    return float(skewnorm.cdf(target, a=skew, loc=mean, scale=max(0.1, std)))
+def interp_quantile_over_prob(
+    milestone: float,
+    quantiles: list[float],
+    q_vals: list[float],
+    scale_ratio: float = 1.0,
+) -> float:
+    """Computes P(Y > milestone) directly from shifted empirical quantile predictions."""
+    shifted = np.maximum(0.0, np.array(q_vals, dtype=float) * scale_ratio)
+    shifted = np.maximum.accumulate(shifted)
+    qs = np.array(quantiles, dtype=float)
+
+    # Deduplicate flat quantile plateaus with tiny epsilon so np.interp is strictly monotonic
+    for i in range(1, len(shifted)):
+        if shifted[i] <= shifted[i - 1]:
+            shifted[i] = shifted[i - 1] + 1e-3
+
+    if milestone <= shifted[0]:
+        span = max(0.5, shifted[1] - shifted[0])
+        tail_drop = qs[0] * math.exp(-max(0.0, shifted[0] - milestone) / span)
+        cdf_val = tail_drop
+    elif milestone >= shifted[-1]:
+        span = max(0.5, shifted[-1] - shifted[-2])
+        tail_rem = (1.0 - qs[-1]) * math.exp(-max(0.0, milestone - shifted[-1]) / span)
+        cdf_val = 1.0 - tail_rem
+    else:
+        cdf_val = float(np.interp(milestone, shifted, qs))
+
+    return float(max(0.055, min(0.945, 1.0 - cdf_val)))
+
+
+def fallback_over_prob(milestone: float, mean: float, std: float, market: str) -> float:
+    k = math.floor(milestone)
+    if market == "FG3M" or mean < 4.0:
+        mu = max(0.05, mean)
+        var = max(mu * 1.05, min(std ** 2, mu * 1.35))
+        if var <= mu * 1.02:
+            return float(1.0 - poisson.cdf(k, mu))
+        r = (mu ** 2) / (var - mu)
+        prob_p = r / (r + mu)
+        return float(1.0 - nbinom.cdf(k, r, prob_p))
+    mkt_skew = 0.20 if market in ("AST", "REB") else 0.10
+    return float(1.0 - skewnorm.cdf(milestone, a=mkt_skew, loc=mean, scale=max(1.25, std)))
 
 
 class UnifiedApexEngine:
-    def __init__(self, min_ev: float = 0.025, min_usage: float = 0.15, side: str = "over"):
+    def __init__(self, min_ev: float = 0.025, max_ev: float = 0.12, min_usage: float = 0.15, side: str = "both"):
         self.min_ev = min_ev
+        self.max_ev = max_ev
         self.min_usage = min_usage
         self.side = side.lower()
         self.team_lookup = build_team_name_lookup()
@@ -138,6 +179,7 @@ class UnifiedApexEngine:
         self.referee_mods: dict[str, dict] = {}
         self.xgb_models: dict = {}
         self.feature_cols: list[str] = []
+        self.quantiles: list[float] = [0.15, 0.50, 0.85]
         self.is_quantile_model: bool = False
 
     def load_dependencies(self, slate_date: str) -> None:
@@ -149,9 +191,8 @@ class UnifiedApexEngine:
         intel_df.columns = [str(c).strip().upper() for c in intel_df.columns]
         for _, row in intel_df.iterrows():
             p_key = sanitize_name(row.get("PLAYER_NAME", ""))
-            if not p_key:
-                continue
-            self.intel_db[p_key] = {k: row[k] for k in intel_df.columns}
+            if p_key:
+                self.intel_db[p_key] = {k: row[k] for k in intel_df.columns}
         print(f"[+] Loaded {len(self.intel_db)} player profiles from {INTEL_PATH.name}")
 
         # 2. Team Advanced Ratings (Opponent Context)
@@ -173,6 +214,7 @@ class UnifiedApexEngine:
             inj_df = pd.read_csv(INJURY_PATH, encoding="utf-8-sig")
             inj_df.columns = [str(c).strip().upper() for c in inj_df.columns]
             status_col = next((c for c in ["INJURY_STATUS", "STATUS"] if c in inj_df.columns), None)
+            team_col = next((c for c in ["TEAM_ABBREVIATION", "TEAM"] if c in inj_df.columns), None)
             for _, row in inj_df.iterrows():
                 p_key = sanitize_name(row.get("PLAYER_NAME", ""))
                 if not p_key or not status_col:
@@ -181,7 +223,11 @@ class UnifiedApexEngine:
                 if "OUT" in status or "SCRATCH" in status:
                     self.scratched_keys.add(p_key)
                     p_prof = self.intel_db.get(p_key, {})
-                    t_abbr = str(p_prof.get("TEAM_ABBR", "")).strip().upper()
+                    t_abbr = (
+                        str(row.get(team_col, "")).strip().upper()
+                        if team_col and pd.notna(row.get(team_col))
+                        else str(p_prof.get("TEAM_ABBR", "")).strip().upper()
+                    )
                     vac_usg = float(p_prof.get("USG_PCT_STABLE", 0.0) or 0.0)
                     if t_abbr and vac_usg >= 0.18:
                         self.team_vacated_usg[t_abbr] = self.team_vacated_usg.get(t_abbr, 0.0) + vac_usg
@@ -206,6 +252,7 @@ class UnifiedApexEngine:
                         "PTS": float(row.get("PTS_Modifier", 1.0)),
                         "AST": float(row.get("AST_Modifier", 1.0)),
                         "REB": float(row.get("REB_Modifier", 1.0)),
+                        "FG3M": float(row.get("3PM_Modifier", 1.0)),
                         "PACE": float(row.get("Pace_Factor", 99.0)) / 99.0,
                     }
                     self.referee_mods[raw_game] = mod
@@ -218,7 +265,8 @@ class UnifiedApexEngine:
         if MANIFEST_PATH.exists():
             manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
             self.feature_cols = manifest.get("features", [])
-            self.is_quantile_model = manifest.get("model_type") == "xgb_quantile_v2"
+            self.quantiles = manifest.get("quantiles", [0.15, 0.50, 0.85])
+            self.is_quantile_model = str(manifest.get("model_type", "")).startswith("xgb_quantile")
 
         if XGB_AVAILABLE:
             for market, path in BRAIN_PATHS.items():
@@ -229,11 +277,17 @@ class UnifiedApexEngine:
                         self.xgb_models[market] = bst
                     except Exception as exc:
                         print(f"[-] Failed loading {market} brain: {exc}")
-            print(f"[+] Mounted {len(self.xgb_models)} XGBoost brains (quantile_mode={self.is_quantile_model})")
+            print(f"[+] Mounted {len(self.xgb_models)} XGBoost brains (quantiles={self.quantiles})")
 
-    def _resolve_matchup_context(self, player_team: str, matchup: str, last_game_date: str, slate_date: str) -> tuple[float, str, float, float]:
+    def _resolve_matchup_context(
+        self, player_team: str, matchup: str, last_game_date: str, slate_date: str
+    ) -> tuple[str, float, str, float, float, bool]:
+        """Resolves team/opponent cleanly and detects newly traded players whose intel TEAM_ABBR lags."""
+        resolved_team = player_team
         is_home = 0.0
         opp_abbr = "UNK"
+        trade_synced = False
+
         if "@" in matchup:
             parts = [p.strip() for p in matchup.split("@", 1)]
             away_abbr = self.team_lookup.get(parts[0], parts[0][:3])
@@ -244,6 +298,12 @@ class UnifiedApexEngine:
             elif player_team == away_abbr:
                 is_home = 0.0
                 opp_abbr = home_abbr
+            else:
+                # Newly traded player debuting before box-score log updates TEAM_ABBR
+                resolved_team = home_abbr
+                opp_abbr = away_abbr
+                is_home = 1.0
+                trade_synced = True
 
         rest_days = 3.0
         if last_game_date and str(last_game_date) != "nan":
@@ -256,7 +316,7 @@ class UnifiedApexEngine:
             except ValueError:
                 pass
         is_b2b = 1.0 if rest_days == 1.0 else 0.0
-        return is_home, opp_abbr, rest_days, is_b2b
+        return resolved_team, is_home, opp_abbr, rest_days, is_b2b, trade_synced
 
     def _build_feature_row(self, profile: dict, is_home: float, opp_abbr: str, rest_days: float, is_b2b: float) -> list[float]:
         opp_ctx = self.team_stats.get(opp_abbr, {"OPP_DEF_RATING": 112.0, "OPP_PACE": 99.0, "OPP_REB_PCT": 0.50})
@@ -292,7 +352,7 @@ class UnifiedApexEngine:
         cols = self.feature_cols or list(combined.keys())
         return [float(combined.get(c, 0.0)) for c in cols]
 
-    def run(self, include_alternates: bool = False, target_date: str = '') -> None:
+    def run(self, include_alternates: bool = False, target_date: str = "") -> None:
         if not PROPS_PATH.exists():
             print(f"[!] Missing props file: {PROPS_PATH}")
             return
@@ -336,28 +396,32 @@ class UnifiedApexEngine:
             if not profile:
                 continue
 
-            player_team = str(profile.get("TEAM_ABBR", "UNK")).strip().upper()
+            raw_team = str(profile.get("TEAM_ABBR", "UNK")).strip().upper()
             last_dt = str(profile.get("LAST_GAME_DATE", ""))
-            is_home, opp_abbr, rest_days, is_b2b = self._resolve_matchup_context(
-                player_team, matchup, last_dt, slate_date
+            player_team, is_home, opp_abbr, rest_days, is_b2b, trade_synced = self._resolve_matchup_context(
+                raw_team, matchup, last_dt, slate_date
             )
+            if opp_abbr == "UNK":
+                continue
 
-            # Predict conditional quantiles [q15, q50, q85]
-            std_col = 'PTS_STD_10' if market == 'FG3M' else f'{market}_STD_10'
-            rolling_std = 0.85 if market == 'FG3M' else float(profile.get(std_col, 2.5) or 2.5)
-            mean_val = None
-            std_val = max(1.50, rolling_std)
+            rolling_std = float(profile.get(f"{market}_STD_10", 0.95 if market == "FG3M" else 2.5) or 0.95)
+            std_floor = 0.65 if market == "FG3M" else 1.50
+            std_val = max(std_floor, rolling_std)
+
+            q_vec: list[float] | None = None
+            mean_val: float | None = None
 
             if XGB_AVAILABLE and market in self.xgb_models and self.feature_cols:
                 try:
                     feat_row = self._build_feature_row(profile, is_home, opp_abbr, rest_days, is_b2b)
                     dmat = xgb.DMatrix(np.array([feat_row]), feature_names=self.feature_cols)
                     raw_pred = self.xgb_models[market].predict(dmat)[0]
-                    if self.is_quantile_model and hasattr(raw_pred, "__len__") and len(raw_pred) == 3:
-                        q15, q50, q85 = float(raw_pred[0]), float(raw_pred[1]), float(raw_pred[2])
-                        mean_val = max(0.1, q50)
-                        q_std = max(1.25, (q85 - q15) / 2.073)
-                        std_val = max(1.50, 0.60 * q_std + 0.40 * rolling_std)
+                    if self.is_quantile_model and hasattr(raw_pred, "__len__") and len(raw_pred) == len(self.quantiles):
+                        q_vec = [max(0.0, float(v)) for v in raw_pred]
+                        mid_idx = len(q_vec) // 2
+                        mean_val = max(0.1, q_vec[mid_idx])
+                        q_std = max(0.65, (q_vec[-1] - q_vec[0]) / 2.56)
+                        std_val = max(std_floor, 0.60 * q_std + 0.40 * rolling_std)
                     else:
                         mean_val = max(0.1, float(raw_pred))
                 except Exception:
@@ -370,7 +434,10 @@ class UnifiedApexEngine:
 
             baseline_mean = mean_val
             triggers = []
+            if trade_synced:
+                triggers.append("TRADE_DEBUT")
 
+            # --- Exogenous Real-Time Context Only (No Double-Counting XGBoost Features) ---
             # 1. Injury / Minute Restriction Penalty
             if p_key in self.penalties:
                 mean_val *= self.penalties[p_key]
@@ -385,50 +452,19 @@ class UnifiedApexEngine:
                     mean_val *= ref_mult
                     triggers.append(f"REF({ref_mult:.2f}x)")
 
-            # 3. Kinetic Decoy Guard (Filter 33 / McBride Tax)
+            # 3. Usage Vacuum Redistribution (Filter 09 — capped at 1.15x)
             usg_pct = float(profile.get("USG_PCT_STABLE", 0.20))
-            kin_ratio = float(profile.get("KINETIC_RATIO", 0.85))
-            spd_def = float(profile.get("AVG_SPEED_DEF", 3.8))
-            if market == "PTS" and usg_pct < 0.20 and kin_ratio >= 0.95 and spd_def >= 4.0:
-                mean_val *= 0.94
-                triggers.append("F33_DECOY(0.94x)")
-
-            # 4. eFG% Mean-Reversion Guard
-            efg_delta = float(profile.get("EFG_DELTA_L5", 0.0))
-            if market == "PTS" and efg_delta > 0.08:
-                mean_val *= 0.94
-                triggers.append("EFG_REG(0.94x)")
-
-            # 5. Glass Cannibalization Guard (Filter 61)
-            opp_reb_pct = self.team_stats.get(opp_abbr, {}).get("OPP_REB_PCT", 0.50)
-            if market == "REB" and opp_reb_pct > 0.515:
-                mean_val *= 0.94
-                triggers.append("F61_GLASS(0.94x)")
-
-            # 6. Back-to-Back Fatigue Guard
-            if is_b2b == 1.0:
-                mean_val *= 0.96
-                std_val *= 1.12
-                triggers.append("B2B(0.96x)")
-
-            # 7. Usage Vacuum Redistribution (Filter 09 — capped at 1.15x)
             vacated_usg = self.team_vacated_usg.get(player_team, 0.0)
             if vacated_usg >= 0.22 and usg_pct >= 0.16:
                 vac_boost = min(1.15, 1.0 + (vacated_usg * 0.22))
                 mean_val *= vac_boost
                 triggers.append(f"F09_VAC({vac_boost:.2f}x)")
 
-            # 8. Blowout Early-Exit Shield (Filter 24)
+            # 4. Blowout Early-Exit Shield (Filter 24)
             spread_raw = pd.to_numeric(row.get("Spread_Home"), errors="coerce")
             if pd.notna(spread_raw) and abs(float(spread_raw)) >= 10.5 and usg_pct >= 0.25:
                 mean_val *= 0.93
                 triggers.append(f"F24_BLOWOUT({abs(float(spread_raw)):.1f})")
-
-            # Scale dispersion with recent-vs-season minutes shift
-            min_l5 = float(profile.get("MIN_L5", 20.0) or 20.0)
-            min_sea = float(profile.get("MIN_STABLE", min_l5) or min_l5)
-            min_ratio = max(0.75, min(1.35, min_l5 / max(1.0, min_sea)))
-            std_val *= math.sqrt(min_ratio)
 
             # Anti-Poisoning Governor: cap post-model drift to +/-25%
             shift = mean_val / max(0.1, baseline_mean)
@@ -437,16 +473,17 @@ class UnifiedApexEngine:
             elif shift < 0.75:
                 mean_val = baseline_mean * 0.75
 
-            # Evaluate both bookmakers and keep the best EV offer
+            exog_ratio = mean_val / max(0.1, baseline_mean)
+
             book_candidates = [
                 (
-                    str(row.get("Book1_Key", "BetMGM") or "BetMGM"),
+                    str(row.get("Book1_Key", "betmgm") or "betmgm"),
                     row.get("BetMGM_Milestone"),
                     row.get("BetMGM_Odds"),
                     row.get("BetMGM_Under_Odds"),
                 ),
                 (
-                    str(row.get("Book2_Key", "DraftKings") or "DraftKings"),
+                    str(row.get("Book2_Key", "draftkings") or "draftkings"),
                     row.get("Book2_Milestone"),
                     row.get("Book2_Odds"),
                     row.get("Book2_Under_Odds"),
@@ -459,31 +496,35 @@ class UnifiedApexEngine:
                     continue
                 milestone = float(pt_raw)
 
-                # 15% Bayesian market-line shrinkage prevents false +35% edges on sudden role/lineup shifts
-                calibrated_mean = (0.85 * mean_val) + (0.15 * milestone)
-                mkt_skew = 0.45 if market in ('AST', 'REB', 'FG3M') else 0.15
-                prob_over_raw = (1.0 - skew_normal_cdf(milestone, calibrated_mean, std_val, skew=mkt_skew)) * 100.0
-                prob_over = round(max(5.50, min(94.50, prob_over_raw)), 2)
-                prob_under = round(100.0 - prob_over, 2)
-
                 fair_over, fair_under = compute_novig_probs(over_odds_raw, under_odds_raw)
                 vig_over = odds_to_implied_prob(over_odds_raw)
                 vig_under = odds_to_implied_prob(under_odds_raw)
+                if fair_over is None or vig_over is None:
+                    continue
 
-                if fair_over is not None and vig_over is not None:
-                    ev_over = round((prob_over / 100.0) - fair_over, 4)
-                    cand_over = {
-                        "Side": "OVER",
-                        "Book": book_name,
-                        "Milestone": milestone,
-                        "Odds": int(float(over_odds_raw)),
-                        "Model_Prob_%": prob_over,
-                        "NoVig_Prob_%": round(fair_over * 100.0, 2),
-                        "Vig_Prob_%": round(vig_over * 100.0, 2),
-                        "EV_Edge": ev_over,
-                    }
-                    if best_offer is None or cand_over["EV_Edge"] > best_offer["EV_Edge"]:
-                        best_offer = cand_over
+                if q_vec is not None:
+                    raw_over = interp_quantile_over_prob(milestone, self.quantiles, q_vec, scale_ratio=exog_ratio)
+                else:
+                    raw_over = fallback_over_prob(milestone, mean_val, std_val, market)
+
+                # Probability-space Bayesian shrinkage (40% empirical model + 60% no-vig market prior)
+                cal_over = (0.40 * raw_over) + (0.60 * fair_over)
+                prob_over = round(max(5.50, min(94.50, cal_over * 100.0)), 2)
+                prob_under = round(100.0 - prob_over, 2)
+
+                ev_over = round((prob_over / 100.0) - fair_over, 4)
+                cand_over = {
+                    "Side": "OVER",
+                    "Book": book_name,
+                    "Milestone": milestone,
+                    "Odds": int(float(over_odds_raw)),
+                    "Model_Prob_%": prob_over,
+                    "NoVig_Prob_%": round(fair_over * 100.0, 2),
+                    "Vig_Prob_%": round(vig_over * 100.0, 2),
+                    "EV_Edge": ev_over,
+                }
+                if best_offer is None or cand_over["EV_Edge"] > best_offer["EV_Edge"]:
+                    best_offer = cand_over
 
                 if self.side == "both" and fair_under is not None and vig_under is not None:
                     ev_under = round((prob_under / 100.0) - fair_under, 4)
@@ -503,11 +544,13 @@ class UnifiedApexEngine:
             if best_offer is None:
                 continue
 
-            action = (
-                f"BUY {best_offer['Side']}"
-                if (best_offer["Model_Prob_%"] >= 57.5 and best_offer["EV_Edge"] >= self.min_ev)
-                else "PASS"
+            # Exclude trade-debut rows from automated BUY until first team box score is logged
+            is_actionable = (
+                not trade_synced
+                and best_offer["Model_Prob_%"] >= 54.0
+                and self.min_ev <= best_offer["EV_Edge"] <= self.max_ev
             )
+            action = f"BUY {best_offer['Side']}" if is_actionable else "PASS"
 
             sim_records.append(
                 {
@@ -521,7 +564,7 @@ class UnifiedApexEngine:
                     "Book": best_offer["Book"],
                     "Milestone": best_offer["Milestone"],
                     "Odds": best_offer["Odds"],
-                    "Expected_Target": round((0.85 * mean_val) + (0.15 * best_offer["Milestone"]), 2),
+                    "Expected_Target": round(mean_val, 2),
                     "Proj_Std": round(std_val, 2),
                     "Model_Prob_%": best_offer["Model_Prob_%"],
                     "NoVig_Prob_%": best_offer["NoVig_Prob_%"],
@@ -533,7 +576,7 @@ class UnifiedApexEngine:
             )
 
         if not sim_records:
-            print("[!] Zero predictions generated. Check player overlap between hybrid_prop_master.csv and intel CSV.")
+            print("[!] Zero predictions generated.")
             return
 
         SIM_DIR.mkdir(parents=True, exist_ok=True)
@@ -544,7 +587,6 @@ class UnifiedApexEngine:
         df_ev = df_all[
             (df_all["Action"].str.startswith("BUY"))
             & (df_all["USG_PCT"] >= self.min_usage)
-            & (df_all["Model_Prob_%"] < 94.5)
         ].copy()
 
         df_parlay = (
@@ -558,22 +600,23 @@ class UnifiedApexEngine:
         print(f"\n[+] Full Calibrated Slate ({len(df_all)} lines) -> {slate_out}")
         print(f"[+] High-EV Parlay Picks ({len(df_parlay)} lines) -> {parlay_out}")
         if not df_parlay.empty:
-            print("\n--- TOP NO-VIG EV SELECTIONS ---")
+            print("\n--- TOP CALIBRATED NO-VIG EV SELECTIONS ---")
             cols = [
                 "Matchup", "Player", "Market", "Side", "Book",
                 "Milestone", "Odds", "Expected_Target", "Model_Prob_%", "NoVig_Prob_%", "EV_Edge", "Triggers"
             ]
-            print(df_parlay[cols].head(12).to_string(index=False))
+            print(df_parlay[cols].head(15).to_string(index=False))
         print("=" * 80)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Unified Quantile Apex Simulation & No-Vig EV Engine")
+    parser = argparse.ArgumentParser(description="Unified Quantile Apex Simulation & No-Vig EV Engine (V7.0)")
     parser.add_argument("--include-alternates", action="store_true", help="Include alternate ladder lines.")
     parser.add_argument("--min-ev", type=float, default=0.025, help="Minimum no-vig EV edge threshold (default: 0.025).")
-    parser.add_argument("--side", choices=["over", "both"], default="over", help="Evaluate Overs only or both Overs and Unders.")
+    parser.add_argument("--max-ev", type=float, default=0.12, help="Maximum plausible no-vig EV edge threshold (default: 0.12).")
+    parser.add_argument("--side", choices=["over", "both"], default="both", help="Evaluate Overs only or both Overs and Unders.")
     parser.add_argument("--date", type=str, default="", help="Expected slate date (YYYY-MM-DD).")
     args = parser.parse_args()
 
-    engine = UnifiedApexEngine(min_ev=args.min_ev, side=args.side)
+    engine = UnifiedApexEngine(min_ev=args.min_ev, max_ev=args.max_ev, side=args.side)
     engine.run(include_alternates=args.include_alternates, target_date=args.date)
