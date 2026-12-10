@@ -4,6 +4,13 @@
 *.pem
 *.key
 
+# --- Local Helper Scripts, Personal Notes & Legacy Archive ---
+cloud_sync.sh
+commands.txt
+audit_workspace_health.py
+build_agent_context.py
+archive/
+
 # --- Python Virtual Environments & Caches ---
 nbanv/
 .venv/
@@ -28,7 +35,7 @@ Logs/Simulations/*.json
 Prop Master/*.csv
 Training_Data/*.csv
 
-# Preserve directory scaffolding in Git
+# Preserve clean folder scaffolding on GitHub
 !Core/.gitkeep
 !Logs/.gitkeep
 !Logs/Simulations/.gitkeep
@@ -36,6 +43,8 @@ Training_Data/*.csv
 !Prop Master/.gitkeep
 !Scripts/.gitkeep
 !Training_Data/.gitkeep
+!ingestion/.gitkeep
+!process/.gitkeep
 !utils/.gitkeep
 
 # --- Auto-Generated Local Diagnostic Dumps ---
