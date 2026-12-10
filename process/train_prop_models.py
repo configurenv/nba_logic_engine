@@ -1,125 +1,264 @@
 #!/usr/bin/env python3
-# =================================================================================================
-# NBA LOGIC ENGINE — CORE PROCESSING & TRAINING LAYER
-# FILE: Scripts/train_prop_models.py
-# ROLE: XGBoost Neural Sub-Brain Trainer utilizing Stabilized Quantum Intel
-# =================================================================================================
+"""
+NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V2.0)
+Inputs:
+  - Logs/Forensic_Game_Logs.csv
+  - Logs/QUANTUM_STABILIZED_INTEL.csv
+  - Logs/League_Advanced_Stats.csv
+Outputs:
+  - Models/omega_actual_{pts,ast,reb}_brain.json
+  - Models/model_feature_manifest.json
+"""
 
-import os
-import pandas as pd
+import json
+import re
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 
 try:
     import xgboost as xgb
-    XGB_TRAINING_AVAILABLE = True
+    XGB_AVAILABLE = True
 except ImportError:
-    XGB_TRAINING_AVAILABLE = False
-    print("[WARNING] xgboost library not found. Please install via: pip install xgboost")
+    XGB_AVAILABLE = False
 
-class PropModelTrainer:
-    def __init__(self):
-        # --- DYNAMIC ENVIRONMENT & PATH RESILIENCE ---
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        self.base_dir = os.getenv('BASE_DIR', os.path.dirname(script_dir) if os.path.basename(script_dir) in ['Scripts', 'Core', 'process', 'ingestion', 'utils'] else script_dir)
-        
-        self.logs_dir = os.path.join(self.base_dir, "Logs")
-        self.models_dir = os.path.join(self.base_dir, "Models")
-        os.makedirs(self.models_dir, exist_ok=True)
-        
-        self.intel_path = os.path.join(self.logs_dir, "QUANTUM_STABILIZED_INTEL.csv")
-        self.telemetry_path = os.path.join(self.logs_dir, "REGULAR_SEASON_MASTER_TELEMETRY.csv")
+BASE_DIR = Path(__file__).resolve().parent.parent
+LOGS_DIR = BASE_DIR / "Logs"
+MODELS_DIR = BASE_DIR / "Models"
 
-    def train_models(self):
-        print("=================================================================")
-        print("     NBA LOGIC ENGINE: PREDICTIVE MODEL TRAINING MODULE          ")
-        print("=================================================================")
-        
-        if not XGB_TRAINING_AVAILABLE:
-            print("[ERROR] XGBoost package required for training.")
-            return
-            
-        if not os.path.exists(self.intel_path) or not os.path.exists(self.telemetry_path):
-            print("[ERROR] Missing required feature intelligence or telemetry logs.")
-            return
+GAME_LOGS_PATH = LOGS_DIR / "Forensic_Game_Logs.csv"
+INTEL_PATH = LOGS_DIR / "QUANTUM_STABILIZED_INTEL.csv"
+TEAM_STATS_PATH = LOGS_DIR / "League_Advanced_Stats.csv"
+MANIFEST_PATH = MODELS_DIR / "model_feature_manifest.json"
 
-        intel_df = pd.read_csv(self.intel_path)
-        tele_df = pd.read_csv(self.telemetry_path, low_memory=False)
-        
-        # Standardize ASCII headers
-        intel_df.columns = [str(c).strip().upper() for c in intel_df.columns]
-        tele_df.columns = [str(c).strip().upper() for c in tele_df.columns]
-        
-        print(f"[INFO] Ingested Intel: {intel_df.shape[0]} rows x {intel_df.shape[1]} cols | Telemetry: {tele_df.shape[0]} rows x {tele_df.shape[1]} cols")
-        
-        if 'PLAYER_NAME' in intel_df.columns:
-            intel_df['PLAYER_NAME'] = intel_df['PLAYER_NAME'].astype(str).str.strip().str.upper()
-        if 'PLAYER_NAME' in tele_df.columns:
-            tele_df['PLAYER_NAME'] = tele_df['PLAYER_NAME'].astype(str).str.strip().str.upper()
+QUANTILES = [0.15, 0.50, 0.85]
 
-        # Merge telemetry targets with quantum spatial features
-        merged_df = pd.merge(intel_df, tele_df, on='PLAYER_NAME', how='inner', suffixes=('', '_tele'))
-        
-        print(f"[INFO] Merged Architecture: {merged_df.shape[0]} mapped entities ready for dimensional extraction.")
-        
-        if merged_df.empty:
-            print("[DEBUG CRITICAL ERROR] Merged DataFrame is completely EMPTY! Check PLAYER_NAME key alignment.")
-            return
+FEATURE_COLUMNS = [
+    "IS_HOME",
+    "REST_DAYS",
+    "IS_B2B",
+    "GP_PRIOR",
+    "MIN_L5",
+    "MIN_L10",
+    "MIN_SEASON",
+    "PTS_L5",
+    "PTS_L10",
+    "PTS_STD10",
+    "PTS_SEASON",
+    "REB_L5",
+    "REB_L10",
+    "REB_STD10",
+    "REB_SEASON",
+    "AST_L5",
+    "AST_L10",
+    "AST_STD10",
+    "AST_SEASON",
+    "FG3M_L5",
+    "EFG_DELTA_L5",
+    "USG_PCT_STABLE",
+    "PACE_STABLE",
+    "KINETIC_RATIO",
+    "FDI",
+    "WHISTLE_MULTIPLIER",
+    "OPP_DEF_RATING",
+    "OPP_PACE",
+    "OPP_REB_PCT",
+]
 
-        # Define dynamic feature matrix including rolling, spatial (QSQ), and kinematic (Sigma) parameters
-        features = [
-            'USG_PCT_STABLE', 
-            'PACE_STABLE', 
-            'PRE_DIST_RATIO', 
-            'WHISTLE_MULTIPLIER', 
-            'QSQ_DELTA',
-            'WORK_CAPACITY_SIGMA'
-        ]
-        
-        # Ensure all core features exist; instantiate to 0.0 if missing to prevent pipeline collapse
-        for col in features:
-            if col not in merged_df.columns:
-                merged_df[col] = 0.0
 
-        targets = {
-            'PTS': next((c for c in ['PTS_STABLE', 'PTS_BASE', 'PTS'] if c in merged_df.columns), None),
-            'AST': next((c for c in ['AST_STABLE', 'AST_BASE', 'AST'] if c in merged_df.columns), None),
-            'REB': next((c for c in ['REB_STABLE', 'REB_BASE', 'REB'] if c in merged_df.columns), None)
+def normalize_name(name: str) -> str:
+    if pd.isna(name):
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(name))
+    ascii_str = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_str).strip().upper()
+
+
+def build_training_matrix() -> pd.DataFrame:
+    if not GAME_LOGS_PATH.exists():
+        raise FileNotFoundError(f"Missing game logs: {GAME_LOGS_PATH}")
+
+    logs = pd.read_csv(GAME_LOGS_PATH, encoding="utf-8-sig", low_memory=False)
+    logs.columns = [str(c).strip().upper() for c in logs.columns]
+
+    name_col = "PLAYER_NAME_CLEAN" if "PLAYER_NAME_CLEAN" in logs.columns else "PLAYER_NAME"
+    logs["PLAYER_KEY"] = logs[name_col].apply(normalize_name)
+    logs["GAME_DATE_DT"] = pd.to_datetime(logs["GAME_DATE"], errors="coerce")
+    logs = (
+        logs.dropna(subset=["PLAYER_KEY", "GAME_DATE_DT"])
+        .sort_values(["PLAYER_KEY", "GAME_DATE_DT", "GAME_ID"])
+        .reset_index(drop=True)
+    )
+
+    for col in ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "IS_HOME"]:
+        if col in logs.columns:
+            logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(0.0)
+        else:
+            logs[col] = 0.0
+
+    # Strictly prior-game shifted features (zero target leakage)
+    grp = logs.groupby("PLAYER_KEY", sort=False)
+    logs["GP_PRIOR"] = grp.cumcount().astype(float)
+    logs["REST_DAYS"] = grp["GAME_DATE_DT"].diff().dt.days.fillna(3.0).clip(1.0, 7.0)
+    logs["IS_B2B"] = (logs["REST_DAYS"] == 1.0).astype(float)
+
+    for stat in ["MIN", "PTS", "REB", "AST", "FG3M"]:
+        shifted = grp[stat].shift(1)
+        s_grp = shifted.groupby(logs["PLAYER_KEY"], sort=False)
+        logs[f"{stat}_L5"] = s_grp.transform(lambda s: s.rolling(5, min_periods=1).mean())
+        logs[f"{stat}_L10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=1).mean())
+        logs[f"{stat}_STD10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=2).std(ddof=1))
+        logs[f"{stat}_SEASON"] = s_grp.transform(lambda s: s.expanding(min_periods=1).mean())
+
+    # Prior L5 vs season eFG% delta
+    fgm_l5 = grp["FGM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
+    fg3m_l5 = grp["FG3M"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
+    fga_l5 = grp["FGA"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
+    efg_l5 = np.where(fga_l5 > 0, (fgm_l5 + 0.5 * fg3m_l5) / fga_l5, 0.52)
+
+    fgm_sea = grp["FGM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    fg3m_sea = grp["FG3M"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    fga_sea = grp["FGA"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    efg_sea = np.where(fga_sea > 0, (fgm_sea + 0.5 * fg3m_sea) / fga_sea, 0.52)
+    logs["EFG_DELTA_L5"] = efg_l5 - efg_sea
+
+    for stat, fallback in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75)]:
+        logs[f"{stat}_STD10"] = logs[f"{stat}_STD10"].fillna(np.maximum(fallback, logs[f"{stat}_SEASON"] * 0.28))
+
+    # Merge player profile features from QUANTUM_STABILIZED_INTEL.csv
+    if INTEL_PATH.exists():
+        intel = pd.read_csv(INTEL_PATH, encoding="utf-8-sig")
+        intel.columns = [str(c).strip().upper() for c in intel.columns]
+        intel["PLAYER_KEY"] = intel["PLAYER_NAME"].apply(normalize_name)
+        profile_cols = ["PLAYER_KEY", "USG_PCT_STABLE", "PACE_STABLE", "KINETIC_RATIO", "FDI", "WHISTLE_MULTIPLIER"]
+        avail = [c for c in profile_cols if c in intel.columns]
+        logs = logs.merge(intel[avail].drop_duplicates("PLAYER_KEY"), on="PLAYER_KEY", how="left")
+
+    # Merge opponent ratings from League_Advanced_Stats.csv
+    if TEAM_STATS_PATH.exists() and "OPP_ABBR" in logs.columns:
+        teams = pd.read_csv(TEAM_STATS_PATH, encoding="utf-8-sig")
+        teams.columns = [str(c).strip().upper() for c in teams.columns]
+        if "TEAM_ABBREVIATION" in teams.columns:
+            opp_df = teams[["TEAM_ABBREVIATION", "DEF_RATING", "PACE", "REB_PCT"]].rename(
+                columns={
+                    "TEAM_ABBREVIATION": "OPP_ABBR",
+                    "DEF_RATING": "OPP_DEF_RATING",
+                    "PACE": "OPP_PACE",
+                    "REB_PCT": "OPP_REB_PCT",
+                }
+            )
+            logs["OPP_ABBR"] = logs["OPP_ABBR"].astype(str).str.strip().str.upper()
+            logs = logs.merge(opp_df.drop_duplicates("OPP_ABBR"), on="OPP_ABBR", how="left")
+
+    defaults = {
+        "USG_PCT_STABLE": 0.20,
+        "PACE_STABLE": 99.0,
+        "KINETIC_RATIO": 0.85,
+        "FDI": 0.68,
+        "WHISTLE_MULTIPLIER": 0.98,
+        "OPP_DEF_RATING": 112.0,
+        "OPP_PACE": 99.0,
+        "OPP_REB_PCT": 0.50,
+    }
+    for col, val in defaults.items():
+        if col not in logs.columns:
+            logs[col] = val
+        else:
+            logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(val)
+
+    # Require >= 3 prior games so rolling features are populated
+    trainable = logs[logs["GP_PRIOR"] >= 3.0].copy()
+    for col in FEATURE_COLUMNS:
+        trainable[col] = pd.to_numeric(trainable[col], errors="coerce").fillna(0.0)
+
+    return trainable
+
+
+def train_quantile_models() -> None:
+    print("=" * 78)
+    print("NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V2.0)")
+    print("=" * 78)
+
+    if not XGB_AVAILABLE:
+        raise RuntimeError("xgboost is not installed in the active Python environment.")
+
+    df = build_training_matrix()
+    cutoff = df["GAME_DATE_DT"].max() - pd.Timedelta(days=10)
+    train_split = df[df["GAME_DATE_DT"] <= cutoff]
+    val_split = df[df["GAME_DATE_DT"] > cutoff]
+    print(f"[+] Trainable player-game rows: {len(df):,} (Train: {len(train_split):,}, Val: {len(val_split):,})")
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    alpha_arr = np.array(QUANTILES, dtype=float)
+    metrics_summary = {}
+
+    for market in ["PTS", "AST", "REB", "FG3M"]:
+        y_tr = pd.to_numeric(train_split[market], errors="coerce").fillna(0.0)
+        y_va = pd.to_numeric(val_split[market], errors="coerce").fillna(0.0)
+        y_full = pd.to_numeric(df[market], errors="coerce").fillna(0.0)
+
+        dtrain = xgb.QuantileDMatrix(train_split[FEATURE_COLUMNS], y_tr)
+        dval = xgb.QuantileDMatrix(val_split[FEATURE_COLUMNS], y_va, ref=dtrain)
+
+        params = {
+            "objective": "reg:quantileerror",
+            "tree_method": "hist",
+            "quantile_alpha": alpha_arr,
+            "max_depth": 4,
+            "learning_rate": 0.04,
+            "subsample": 0.8,
+            "colsample_bytree": 0.8,
+            "min_child_weight": 15,
+            "reg_alpha": 1.0,
+            "reg_lambda": 2.0,
+            "seed": 42,
         }
-        
-        for market, target_col in targets.items():
-            if not target_col or target_col not in merged_df.columns:
-                print(f"[WARNING] Target vector for {market} not found. Bypassing sub-brain training.")
-                continue
-                
-            X = merged_df[features].fillna(0)
-            y = merged_df[target_col].fillna(0)
-            
-            if y.nunique() <= 1 or y.max() == 0:
-                print(f"[DEBUG CRITICAL ERROR] Target vector '{target_col}' has ZERO variance. Model flatline imminent.")
-                continue
 
-            print(f"[TRAINING] Compiling {market} Sub-Brain (Target: {target_col} | Mean: {round(float(y.mean()), 2)})...")
-            
-            dtrain = xgb.DMatrix(X, label=y)
-            params = {
-                'objective': 'reg:squarederror',
-                'max_depth': 4,
-                'eta': 0.05,
-                'subsample': 0.8,
-                'colsample_bytree': 0.8,
-                'seed': 42
-            }
-            
-            bst = xgb.train(params, dtrain, num_boost_round=100)
-            model_output_path = os.path.join(self.models_dir, f"omega_actual_{market.lower()}_brain.json")
-            bst.save_model(model_output_path)
-            
-            print(f"  -> Locked to: Models/omega_actual_{market.lower()}_brain.json")
+        val_bst = xgb.train(
+            params,
+            dtrain,
+            num_boost_round=350,
+            evals=[(dtrain, "train"), (dval, "val")],
+            early_stopping_rounds=25,
+            verbose_eval=False,
+        )
 
-        print("=================================================================")
-        print(" All predictive prop models successfully calibrated for execution. ")
-        print("=================================================================")
+        val_preds = val_bst.predict(xgb.DMatrix(val_split[FEATURE_COLUMNS], feature_names=FEATURE_COLUMNS))
+        mae_q50 = float(np.mean(np.abs(y_va.values - val_preds[:, 1])))
+        cov_70 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, 2])))
+        best_rounds = max(25, int(val_bst.best_iteration) + 1)
+
+        # Refit on all available 2026-27 games up to yesterday
+        dfull = xgb.QuantileDMatrix(df[FEATURE_COLUMNS], y_full)
+        final_bst = xgb.train(params, dfull, num_boost_round=best_rounds, verbose_eval=False)
+
+        out_path = MODELS_DIR / f"omega_actual_{market.lower()}_brain.json"
+        final_bst.save_model(str(out_path))
+
+        metrics_summary[market] = {
+            "best_rounds": best_rounds,
+            "val_mae_q50": round(mae_q50, 3),
+            "val_interval_coverage": round(cov_70, 3),
+        }
+        print(
+            f"[+] {market}: Saved {out_path.name} | Rounds={best_rounds} | "
+            f"Val Median MAE={mae_q50:.2f} | [q15, q85] Coverage={cov_70:.1%}"
+        )
+
+    manifest = {
+        "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "model_type": "xgb_quantile_v2",
+        "quantiles": QUANTILES,
+        "features": FEATURE_COLUMNS,
+        "validation_metrics": metrics_summary,
+    }
+    MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[+] Wrote feature contract -> {MANIFEST_PATH}")
+    print("=" * 78)
+
 
 if __name__ == "__main__":
-    trainer = PropModelTrainer()
-    trainer.train_models()
+    train_quantile_models()

@@ -1,0 +1,62 @@
+{
+  "trained_at": "2026-12-09 22:55:17",
+  "model_type": "xgb_quantile_v2",
+  "quantiles": [
+    0.15,
+    0.5,
+    0.85
+  ],
+  "features": [
+    "IS_HOME",
+    "REST_DAYS",
+    "IS_B2B",
+    "GP_PRIOR",
+    "MIN_L5",
+    "MIN_L10",
+    "MIN_SEASON",
+    "PTS_L5",
+    "PTS_L10",
+    "PTS_STD10",
+    "PTS_SEASON",
+    "REB_L5",
+    "REB_L10",
+    "REB_STD10",
+    "REB_SEASON",
+    "AST_L5",
+    "AST_L10",
+    "AST_STD10",
+    "AST_SEASON",
+    "FG3M_L5",
+    "EFG_DELTA_L5",
+    "USG_PCT_STABLE",
+    "PACE_STABLE",
+    "KINETIC_RATIO",
+    "FDI",
+    "WHISTLE_MULTIPLIER",
+    "OPP_DEF_RATING",
+    "OPP_PACE",
+    "OPP_REB_PCT"
+  ],
+  "validation_metrics": {
+    "PTS": {
+      "best_rounds": 163,
+      "val_mae_q50": 4.445,
+      "val_interval_coverage": 0.653
+    },
+    "AST": {
+      "best_rounds": 144,
+      "val_mae_q50": 1.295,
+      "val_interval_coverage": 0.678
+    },
+    "REB": {
+      "best_rounds": 92,
+      "val_mae_q50": 1.858,
+      "val_interval_coverage": 0.67
+    },
+    "FG3M": {
+      "best_rounds": 209,
+      "val_mae_q50": 0.862,
+      "val_interval_coverage": 0.709
+    }
+  }
+}

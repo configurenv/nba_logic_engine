@@ -35,7 +35,7 @@ class Sentinel_Production_Apex:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         self.base_dir = os.getenv('BASE_DIR', os.path.dirname(script_dir) if os.path.basename(script_dir) in ['Scripts', 'Script', 'Core', 'process', 'ingestion'] else script_dir)
         
-        self.props_path = os.path.join(self.base_dir, "Prop Master", "player_prop_master.csv")
+        self.props_path = os.path.join(self.base_dir, "active_prop_slate.csv")
         
         # --- DYNAMIC TIMESTAMP FILE NAMING ---
         current_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

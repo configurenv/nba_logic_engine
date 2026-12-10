@@ -315,7 +315,7 @@ def main():
     purge_zone_identifiers(BASE_DIR)
         
     # Updated to active 2026-2027 season
-    target_season = "2025-26"
+    target_season = "2026-27"
     active_session = build_nba_session()
     
     # Process Regular Season Telemetry Logging

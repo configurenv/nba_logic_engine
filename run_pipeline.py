@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""
+NBA LOGIC ENGINE — MASTER DAILY PIPELINE ORCHESTRATOR
+Usage:
+  python run_pipeline.py                                  # Today's full slate
+  python run_pipeline.py --skip-nba --date 2026-12-10     # Tomorrow's odds + EV only
+  python run_pipeline.py --retrain                        # Full run + retrain quantile models
+"""
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+PY = sys.executable
+
+
+def run_step(label: str, cmd: list[str]) -> None:
+    print(f"\n>>> [{label}] Running: {' '.join(cmd)}")
+    subprocess.run(cmd, cwd=str(BASE_DIR), check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="NBA Logic Engine Master Pipeline Orchestrator")
+    parser.add_argument("--retrain", action="store_true", help="Retrain quantile XGBoost models before simulation.")
+    parser.add_argument("--skip-nba", action="store_true", help="Skip NBA.com stat/log downloads and use cached CSVs.")
+    parser.add_argument("--date", type=str, default="", help="Target slate date (YYYY-MM-DD in America/New_York).")
+    parser.add_argument("--side", choices=["over", "both"], default="over", help="Evaluate Overs only or both sides.")
+    parser.add_argument("--min-ev", type=float, default=0.025, help="Minimum no-vig EV edge threshold.")
+    args = parser.parse_args()
+
+    if not args.skip_nba:
+        run_step("1/5 Player Season & Tracking Stats", [PY, "ingestion/extract_player_stats.py"])
+        run_step("2/5 Game Logs & Team Advanced Ratings", [PY, "process/audit_league_forensics.py"])
+        run_step("3/5 Rolling Feature Refinery", [PY, "process/prepare_quantum_intel.py"])
+
+    if args.retrain:
+        run_step("3.5/5 Quantile XGBoost Retraining", [PY, "process/train_prop_models.py"])
+
+    odds_cmd = [
+        PY,
+        "ingestion/fetch_dual_book_props.py",
+        "--books",
+        "betmgm,draftkings,fanduel,williamhill_us",
+        "--markets",
+        "player_points,player_rebounds,player_assists,player_threes",
+    ]
+    if args.date:
+        odds_cmd.extend(["--date", args.date])
+
+    run_step("4/5 Dual-Book Two-Way Props Ingress", odds_cmd)
+    sim_cmd = [PY, "Scripts/run_daily_apex_ev.py", "--side", args.side, "--min-ev", str(args.min_ev)]
+    if args.date:
+        sim_cmd.extend(["--date", args.date])
+    run_step("5/5 Quantile Apex EV Simulation", sim_cmd)
+    print("\n[+] Pipeline finished cleanly.")
+
+
+if __name__ == "__main__":
+    main()

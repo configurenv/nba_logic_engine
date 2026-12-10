@@ -1,0 +1,58 @@
+#   Summary 
+python ~/WSL_Backups/nba_logic_engine/audit_workspace_health.py
+
+python ~/WSL_Backups/nba_logic_engine/build_agent_context.py
+
+#  Enter folder 
+cd ~/WSL_Backups/nba_logic_engine
+
+# Evirontment for nba_logic_engine
+source nbanv/bin/activate
+
+#  Post Game Lop Friday Morning 
+cd ~/WSL_Backups/nba_logic_engine
+python process/audit_league_forensics.py
+python Scripts/grade_slate.py --date 2026-12-10
+python process/prepare_quantum_intel.py
+python process/train_prop_models.py
+
+#  Scrips to run 
+python ingestion/extract_player_stats.py
+
+#  Player props
+python ingestion/fetch_dual_book_props.py 
+--books betmgm,draftkings --markets player_points,player_rebounds,player_assists
+
+#  Execute the 2026-27 full-league refresh
+python process/audit_league_forensics.py
+
+
+python Scripts/run_daily_apex_ev.py
+python Scripts/grade_slate.py
+
+#  Run today's (2026-12-09) odds ingress + no-vig EV engine (skips re-downloading NBA stats you just pulled)
+python run_pipeline.py --skip-nba --side both
+
+#  Verify grader against 2026-12-08
+python Scripts/grade_slate.py --date 2026-12-08
+
+#  Run tomorrow's slate once BetMGM/DraftKings post player props (check after 5:00 PM PT tonight or 6:30 AM PT tomorrow)
+python run_pipeline.py --skip-nba --date 2026-12-10 --side both --min-ev 0.025
+
+#  Fetch BetMGM + DraftKings player props ONLY for 2026-12-10
+python ingestion/fetch_dual_book_props.py \
+  --books betmgm,draftkings \
+  --markets player_points,player_rebounds,player_assists \
+  --date 2026-12-10
+
+#  Run the EV simulation (auto-reads Game_Date=2026-12-10 from hybrid_prop_master.csv)
+python Scripts/run_daily_apex_ev.py --side both
+
+# After editing so the updated backup function takes effect in your current shell.
+source ~/.bashrc
+
+
+# mitm commands
+mitmweb --showhost
+
+fuser -k 8080/tcp

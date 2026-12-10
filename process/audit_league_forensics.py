@@ -1,108 +1,183 @@
-import time
-import os
-import pandas as pd
-import unicodedata
+#!/usr/bin/env python3
+"""
+NBA LOGIC ENGINE — FULL-LEAGUE GAME LOGS & TEAM ADVANCED STATS HARVESTER (V2.0)
+Outputs:
+  - Logs/League_Advanced_Stats.csv  (30 teams, Advanced ratings + TEAM_ABBREVIATION)
+  - Logs/Forensic_Game_Logs.csv     (All 2026-27 Regular Season player-game rows)
+"""
+
+import argparse
 import re
-from nba_api.stats.endpoints import playergamelogs, leaguedashteamstats
-from requests.exceptions import ReadTimeout, ConnectionError
+import time
+import unicodedata
+from pathlib import Path
 
-# --- PATH CONFIGURATION ---
-BASE_DIR = os.getenv('BASE_DIR', os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-LOGS_DIR = os.path.join(BASE_DIR, "Logs")
-GAME_LOGS_FILE = os.path.join(LOGS_DIR, "Forensic_Game_Logs.csv")
-STATS_FILE = os.path.join(LOGS_DIR, "League_Advanced_Stats.csv")
+import pandas as pd
+from nba_api.stats.endpoints import leaguedashteamstats, leaguegamelog
+from nba_api.stats.library.http import NBAStatsHTTP
+from nba_api.stats.static import teams as nba_static_teams
 
-# TARGETED 2026 POSTSEASON ROSTER
-TARGET_TEAMS = [
-    1610612752, # NYK
-    1610612759, # SAS
-    1610612760, # OKC
-]
+try:
+    from curl_cffi import requests as curl_requests
+    CURL_CFFI_AVAILABLE = True
+except ImportError:
+    CURL_CFFI_AVAILABLE = False
 
-class NameSanitizer:
-    """V35.5 Name Integrity Engine: Resolves encoding distortions and artifacts."""
-    
-    @staticmethod
-    def clean(name):
-        if not isinstance(name, str):
-            return name
-            
-        # 1. Normalize Unicode (converts Vučević -> Vucevic)
-        name = unicodedata.normalize('NFKD', name)
-        name = name.encode('ascii', 'ignore').decode('ascii')
-        
-        # 2. Remove common harvest artifacts (e.g., "i12", "A me")
-        # These patterns appear when UTF-8 bytes are misinterpreted as single characters
-        name = name.replace("i12", "")
-        name = name.replace("A me", "a") # Specific fix for Pacome Dadiet
-        
-        # 3. Final Regex Cleanup (Remove non-alphabetic noise but keep spaces/hyphens)
-        name = re.sub(r'[^a-zA-Z\s\-]', '', name)
-        
-        return name.strip()
+BASE_DIR = Path(__file__).resolve().parent.parent
+LOGS_DIR = BASE_DIR / "Logs"
+GAME_LOGS_FILE = LOGS_DIR / "Forensic_Game_Logs.csv"
+STATS_FILE = LOGS_DIR / "League_Advanced_Stats.csv"
 
-def run_harvest():
-    if not os.path.exists(LOGS_DIR): 
-        os.makedirs(LOGS_DIR)
-    
-    # 1. League Advanced Stats Update
+
+def configure_hardened_session() -> None:
+    """Routes nba_api through a warmed-up curl_cffi Chrome TLS session to avoid Akamai timeouts."""
+    if not CURL_CFFI_AVAILABLE:
+        print("[!] curl_cffi not installed; using default nba_api requests session.")
+        return
+
     try:
-        print("📊 Harvesting League Advanced Stats...")
-        stats = leaguedashteamstats.LeagueDashTeamStats(
-            season='2025-26',
-            measure_type_detailed_defense='Advanced'
-        ).get_data_frames()[0]
-        stats.to_csv(STATS_FILE, index=False, encoding='utf-8-sig')
-        print(f"✅ Advanced Stats Synced: {STATS_FILE}")
-    except Exception as e: 
-        print(f"⚠️ Team Stats Failed: {e}")
+        session = curl_requests.Session(impersonate="chrome120")
+        session.get("https://www.nba.com/stats/", timeout=20)
+        NBAStatsHTTP.set_session(session)
+        print("[+] Configured curl_cffi (chrome120) TLS session with nba.com warmup.")
+    except Exception as exc:
+        print(f"[!] Warmup warning ({exc}); continuing with default session.")
 
-    # 2. Forensic Log Extraction
-    all_logs = []
-    for team_id in TARGET_TEAMS:
-        success = False
-        for attempt in range(3):
-            try:
-                print(f"📥 Harvesting Team {team_id} (Attempt {attempt+1})...")
-                # Pulling Traditional Stats for Volume (PTS, AST, REB)
-                logs = playergamelogs.PlayerGameLogs(
-                    season_nullable='2025-26', 
-                    team_id_nullable=team_id,
-                    season_type_nullable='Playoffs'
-                ).get_data_frames()[0]
-                
-                # Also pull Regular Season to fill gaps
-                rs_logs = playergamelogs.PlayerGameLogs(
-                    season_nullable='2025-26', 
-                    team_id_nullable=team_id,
-                    season_type_nullable='Regular Season'
-                ).get_data_frames()[0]
-                
-                all_logs.extend([logs, rs_logs])
-                success = True
-                break
-            except (ReadTimeout, ConnectionError):
-                time.sleep(3)
-        time.sleep(1.2)
 
-    if all_logs:
-        full_logs = pd.concat(all_logs).drop_duplicates(subset=['GAME_ID', 'PLAYER_ID'])
-        
-        # --- APPLY NAME INTEGRITY ENGINE ---
-        print("🧬 Sanitizing Player Names...")
-        full_logs['PLAYER_NAME'] = full_logs['PLAYER_NAME'].apply(NameSanitizer.clean)
-        
-        # Save with utf-8-sig to ensure Excel/WSL compatibility
-        full_logs.to_csv(GAME_LOGS_FILE, index=False, encoding='utf-8-sig')
-        print(f"✅ Forensic Logs Harvested & Sanitized: {GAME_LOGS_FILE}")
-        
-        # OPTIONAL: Synchronize QUANTUM_STABILIZED_INTEL.csv if it exists
-        intel_path = os.path.join(LOGS_DIR, "QUANTUM_STABILIZED_INTEL.csv")
-        if os.path.exists(intel_path):
-            intel_df = pd.read_csv(intel_path)
-            intel_df['PLAYER_NAME'] = intel_df['PLAYER_NAME'].apply(NameSanitizer.clean)
-            intel_df.to_csv(intel_path, index=False, encoding='utf-8-sig')
-            print("✅ Master Intel Names Sanitized.")
+def normalize_name_ascii(name: str) -> str:
+    """Strips diacritics and extra whitespace without corrupting valid characters."""
+    if pd.isna(name):
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(name))
+    ascii_str = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_str).strip().upper()
+
+
+def parse_matchup_context(matchup: str) -> tuple[int, str]:
+    """Extracts (IS_HOME, OPP_ABBR) from strings like 'BOS @ ATL' or 'ATL vs. BOS'."""
+    if pd.isna(matchup):
+        return 0, "UNK"
+    text = str(matchup).strip().upper()
+    if " VS. " in text:
+        return 1, text.split(" VS. ")[-1].strip()
+    if " @ " in text:
+        return 0, text.split(" @ ")[-1].strip()
+    parts = text.split()
+    return 0, parts[-1] if parts else "UNK"
+
+
+def fetch_with_retry(label: str, fetch_fn, max_attempts: int = 3) -> pd.DataFrame:
+    """Executes an nba_api endpoint call with backoff on transient timeouts."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            print(f"[*] Fetching {label} (attempt {attempt}/{max_attempts})...")
+            df = fetch_fn()
+            if df is not None and not df.empty:
+                return df
+            print(f"[!] {label} returned empty DataFrame.")
+        except Exception as exc:
+            wait_sec = 4 * attempt
+            print(f"[!] {label} error on attempt {attempt}: {exc}. Retrying in {wait_sec}s...")
+            time.sleep(wait_sec)
+    raise RuntimeError(f"Failed to harvest {label} after {max_attempts} attempts.")
+
+
+def harvest_team_advanced_stats(season: str, season_type: str) -> pd.DataFrame:
+    df = fetch_with_retry(
+        f"LeagueDashTeamStats ({season} {season_type} Advanced)",
+        lambda: leaguedashteamstats.LeagueDashTeamStats(
+            season=season,
+            season_type_all_star=season_type,
+            measure_type_detailed_defense="Advanced",
+            per_mode_detailed="PerGame",
+            league_id_nullable="00",
+            timeout=45,
+        ).get_data_frames()[0],
+    )
+
+    # Map TEAM_ID -> TEAM_ABBREVIATION offline so downstream ML joins cleanly
+    id_to_abbr = {int(t["id"]): str(t["abbreviation"]).upper() for t in nba_static_teams.get_teams()}
+    df["TEAM_ABBREVIATION"] = pd.to_numeric(df["TEAM_ID"], errors="coerce").map(id_to_abbr).fillna("UNK")
+
+    # Place TEAM_ABBREVIATION right next to TEAM_NAME
+    cols = df.columns.tolist()
+    cols.remove("TEAM_ABBREVIATION")
+    insert_idx = cols.index("TEAM_NAME") + 1 if "TEAM_NAME" in cols else 1
+    cols.insert(insert_idx, "TEAM_ABBREVIATION")
+    return df[cols]
+
+
+def _extract_player_logs_df(season: str, season_type: str) -> pd.DataFrame:
+    ep = leaguegamelog.LeagueGameLog(
+        season=season,
+        season_type_all_star=season_type,
+        player_or_team_abbreviation="P",
+        league_id="00",
+        timeout=60,
+    )
+    try:
+        return ep.get_data_frames()[0]
+    except KeyError:
+        raw = ep.get_dict()
+        rs = raw.get("resultSets") or raw.get("resultSet")
+        target = rs[0] if isinstance(rs, list) else rs
+        if isinstance(target, dict) and "headers" in target and "rowSet" in target:
+            return pd.DataFrame(target["rowSet"], columns=target["headers"])
+        raise KeyError(f"Unexpected payload keys: {list(raw.keys())}")
+
+
+def harvest_player_game_logs(season: str, season_type: str) -> pd.DataFrame:
+    df = fetch_with_retry(
+        f"LeagueGameLog ({season} {season_type} Full League Players)",
+        lambda: _extract_player_logs_df(season, season_type),
+    )
+
+    # Preserve leading zeros on 10-digit NBA Game IDs
+    df["GAME_ID"] = df["GAME_ID"].astype(str).str.strip().str.zfill(10)
+    df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
+    df["PLAYER_NAME_CLEAN"] = df["PLAYER_NAME"].apply(normalize_name_ascii)
+
+    matchup_parsed = df["MATCHUP"].apply(parse_matchup_context)
+    df["IS_HOME"] = [m[0] for m in matchup_parsed]
+    df["OPP_ABBR"] = [m[1] for m in matchup_parsed]
+
+    df = df.drop_duplicates(subset=["GAME_ID", "PLAYER_ID"]).sort_values(
+        by=["GAME_DATE", "GAME_ID", "PLAYER_ID"], ascending=[True, True, True]
+    )
+    return df
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Harvest full-league NBA team advanced stats and player game logs.")
+    parser.add_argument("--season", type=str, default="2026-27", help="NBA season string (default: 2026-27).")
+    parser.add_argument("--season-type", type=str, default="Regular Season", help="Season type (default: Regular Season).")
+    args = parser.parse_args()
+
+    print("=" * 78)
+    print(f"NBA LOGIC ENGINE — GAME LOGS & TEAM STATS HARVESTER ({args.season} | {args.season_type})")
+    print("=" * 78)
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    configure_hardened_session()
+
+    # 1. Team Advanced Stats (30 rows)
+    team_df = harvest_team_advanced_stats(args.season, args.season_type)
+    team_df.to_csv(STATS_FILE, index=False, encoding="utf-8-sig")
+    print(f"[+] Wrote {len(team_df)} team records -> {STATS_FILE}")
+
+    time.sleep(2.0)
+
+    # 2. Full-League Player Game Logs
+    logs_df = harvest_player_game_logs(args.season, args.season_type)
+    logs_df.to_csv(GAME_LOGS_FILE, index=False, encoding="utf-8-sig")
+    min_dt = logs_df["GAME_DATE"].dropna().min()
+    max_dt = logs_df["GAME_DATE"].dropna().max()
+    n_players = logs_df["PLAYER_ID"].nunique()
+    n_games = logs_df["GAME_ID"].nunique()
+    print(f"[+] Wrote {len(logs_df):,} player-game rows ({n_players} players, {n_games} games) -> {GAME_LOGS_FILE}")
+    print(f"[+] Date Coverage: {min_dt} to {max_dt}")
+    print("=" * 78)
+
 
 if __name__ == "__main__":
-    run_harvest()
+    main()

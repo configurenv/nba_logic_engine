@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""
+NBA LOGIC ENGINE — MULTI-BOOKMAKER DAILY PLAYER PROPS INGRESS (V6.0)
+Default Books: betmgm,draftkings,fanduel,williamhill_us (1-region quota cost)
+Outputs:       Prop Master/hybrid_prop_master.csv (BetMGM + Best Sharp Book two-way odds)
+"""
+
+import argparse
+import os
+import re
+import time
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+OUTPUT_PATH = BASE_DIR / "Prop Master" / "hybrid_prop_master.csv"
+META_FILE = BASE_DIR / "Logs" / "MASTER_GAME_METADATA.csv"
+INTEL_FILE = BASE_DIR / "Logs" / "QUANTUM_STABILIZED_INTEL.csv"
+
+BASE_URL = "https://api.the-odds-api.com/v4"
+SPORT_KEY = "basketball_nba"
+DEFAULT_MARKETS = ["player_points", "player_rebounds", "player_assists", "player_threes"]
+DEFAULT_BOOKS = ["betmgm", "draftkings", "fanduel", "williamhill_us"]
+NY_TZ = ZoneInfo("America/New_York")
+
+
+def load_api_key() -> str:
+    env_path = BASE_DIR / ".env"
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+    api_key = os.getenv("ODDS_API_KEY") or os.getenv("SPORTS_API_KEY")
+    if not api_key:
+        raise RuntimeError("ODDS_API_KEY not found in environment or .env file.")
+    return api_key
+
+
+def normalize_name(name: str) -> str:
+    if pd.isna(name):
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(name))
+    ascii_str = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_str).strip().upper()
+
+
+def build_session(api_key: str) -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"x-api-key": api_key, "Accept-Encoding": "gzip"})
+    return session
+
+
+def api_get(session: requests.Session, endpoint: str, params: dict | None = None, max_retries: int = 3) -> requests.Response | None:
+    url = f"{BASE_URL}{endpoint}"
+    for attempt in range(1, max_retries + 1):
+        resp = session.get(url, params=params, timeout=20)
+        if resp.status_code == 200:
+            return resp
+        if resp.status_code == 429:
+            wait_sec = 2.5 * attempt
+            print(f"[!] Rate limited (429) on {endpoint}. Retrying in {wait_sec:.1f}s...")
+            time.sleep(wait_sec)
+            continue
+        print(f"[!] API Error {resp.status_code} on {endpoint}: {resp.text}")
+        return None
+    return None
+
+
+def get_target_date_ny() -> str:
+    return datetime.now(NY_TZ).strftime("%Y-%m-%d")
+
+
+def load_nba_whitelist() -> set[str]:
+    if INTEL_FILE.exists():
+        try:
+            df_intel = pd.read_csv(INTEL_FILE, encoding="utf-8-sig")
+            df_intel.columns = [c.strip().upper() for c in df_intel.columns]
+            name_col = next((c for c in ["PLAYER_NAME", "PLAYER", "NAME"] if c in df_intel.columns), "PLAYER_NAME")
+            whitelist = {normalize_name(n) for n in df_intel[name_col].dropna()}
+            whitelist.discard("")
+            print(f"[+] Loaded {len(whitelist)} NBA players into whitelist from {INTEL_FILE.name}.")
+            return whitelist
+        except Exception as exc:
+            print(f"[!] Warning: Failed to load whitelist ({exc}). Proceeding without whitelist.")
+    return set()
+
+
+def load_valid_teams(target_date: str) -> set[str]:
+    valid_teams = set()
+    if META_FILE.exists():
+        try:
+            df_meta = pd.read_csv(META_FILE, encoding="utf-8-sig")
+            df_meta.columns = [c.strip().lower() for c in df_meta.columns]
+            active_slate = df_meta[df_meta["game_date"].astype(str).str.strip() == target_date]
+            if not active_slate.empty:
+                for m in active_slate["matchup"].dropna().astype(str).str.upper():
+                    teams = m.replace("@", " ").replace("VS", " ").split()
+                    valid_teams.update(t.strip() for t in teams)
+        except Exception as exc:
+            print(f"[!] Warning: Metadata cross-reference skipped ({exc}).")
+    return valid_teams
+
+
+def fetch_slate_game_lines(session: requests.Session, bookmakers: list[str]) -> dict[str, dict]:
+    """Fetches featured spreads and totals for all active NBA events in 1 bulk call."""
+    resp = api_get(
+        session,
+        f"/sports/{SPORT_KEY}/odds",
+        params={
+            "bookmakers": ",".join(bookmakers),
+            "markets": "spreads,totals",
+            "oddsFormat": "american",
+        },
+    )
+    game_lines: dict[str, dict] = {}
+    if not resp:
+        return game_lines
+    for ev in resp.json():
+        eid = ev.get("id", "")
+        home_team = ev.get("home_team", "")
+        spread_val, total_val = None, None
+        for bm in ev.get("bookmakers", []):
+            for mkt in bm.get("markets", []):
+                if mkt.get("key") == "spreads" and spread_val is None:
+                    for out in mkt.get("outcomes", []):
+                        if out.get("name") == home_team and out.get("point") is not None:
+                            spread_val = float(out["point"])
+                elif mkt.get("key") == "totals" and total_val is None:
+                    for out in mkt.get("outcomes", []):
+                        if out.get("name") == "Over" and out.get("point") is not None:
+                            total_val = float(out["point"])
+        game_lines[eid] = {"Spread_Home": spread_val, "Game_Total": total_val}
+    return game_lines
+
+
+def fetch_active_nba_events(session: requests.Session) -> list[dict]:
+    print(f"[*] Pinging The Odds API for active {SPORT_KEY} events...")
+    resp = api_get(session, f"/sports/{SPORT_KEY}/events")
+    return resp.json() if resp else []
+
+
+def fetch_event_markets(session: requests.Session, event_id: str, bookmakers: list[str]) -> list[str]:
+    resp = api_get(
+        session,
+        f"/sports/{SPORT_KEY}/events/{event_id}/markets",
+        params={"bookmakers": ",".join(bookmakers)},
+    )
+    if not resp:
+        return []
+    data = resp.json()
+    player_markets = set()
+    for bookmaker in data.get("bookmakers", []):
+        if bookmaker.get("key") in bookmakers:
+            for market in bookmaker.get("markets", []):
+                m_key = market.get("key", "")
+                if m_key.startswith("player_"):
+                    player_markets.add(m_key)
+    return sorted(player_markets)
+
+
+def fetch_event_player_props(
+    session: requests.Session, event_id: str, matchup_name: str, markets: list[str], bookmakers: list[str]
+) -> tuple[list[dict], dict]:
+    if not markets:
+        return [], {}
+    print(f"[*] Querying {len(markets)} player prop markets for: {matchup_name}")
+    all_responses = []
+    quota_headers = {}
+    chunk_size = 25
+
+    for i in range(0, len(markets), chunk_size):
+        market_chunk = markets[i : i + chunk_size]
+        resp = api_get(
+            session,
+            f"/sports/{SPORT_KEY}/events/{event_id}/odds",
+            params={
+                "bookmakers": ",".join(bookmakers),
+                "markets": ",".join(market_chunk),
+                "oddsFormat": "american",
+                "dateFormat": "iso",
+            },
+        )
+        if not resp:
+            continue
+        all_responses.append(resp.json())
+        quota_headers = {
+            "remaining": resp.headers.get("x-requests-remaining", "N/A"),
+            "used": resp.headers.get("x-requests-used", "N/A"),
+            "last": resp.headers.get("x-requests-last", "N/A"),
+        }
+        time.sleep(0.35)
+
+    return all_responses, quota_headers
+
+
+def generate_dual_book_slate(
+    bookmakers: list[str],
+    markets: list[str] | None = None,
+    discover_all: bool = False,
+    target_date: str | None = None,
+) -> None:
+    api_key = load_api_key()
+    session = build_session(api_key)
+
+    print("=" * 76)
+    print("NBA LOGIC ENGINE: MULTI-BOOKMAKER PLAYER PROPS INGRESS (V6.0)")
+    print(f"Bookmakers Queried ({len(bookmakers)}): {', '.join(bookmakers)}")
+    print("=" * 76)
+
+    op_date = target_date or get_target_date_ny()
+    print(f"[*] Target Operational Date (America/New_York): {op_date}")
+
+    nba_whitelist = load_nba_whitelist()
+    valid_teams = load_valid_teams(op_date)
+
+    events = fetch_active_nba_events(session)
+    game_lines_map = fetch_slate_game_lines(session, bookmakers) if events else {}
+    if not events:
+        print("[!] No active NBA events returned from the API.")
+        return
+
+    merged_props: dict[tuple, dict] = {}
+    book_line_counts: dict[str, int] = {b: 0 for b in bookmakers}
+    games_processed = 0
+    last_quota = {}
+
+    for event in events:
+        event_id = event.get("id")
+        commence_time = event.get("commence_time", "")
+
+        try:
+            utc_dt = datetime.strptime(commence_time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            event_date_ny = utc_dt.astimezone(NY_TZ).strftime("%Y-%m-%d")
+        except ValueError:
+            event_date_ny = ""
+
+        if event_date_ny != op_date:
+            continue
+
+        away_team = event.get("away_team", "").upper().strip()
+        home_team = event.get("home_team", "").upper().strip()
+        matchup = f"{away_team} @ {home_team}"
+
+        if valid_teams and not any(vt in away_team or vt in home_team for vt in valid_teams):
+            continue
+
+        if discover_all:
+            markets_to_pull = fetch_event_markets(session, event_id, bookmakers)
+            time.sleep(0.35)
+        else:
+            markets_to_pull = markets or DEFAULT_MARKETS
+
+        if not markets_to_pull:
+            print(f"[-] No player prop markets posted yet for {matchup}.")
+            continue
+
+        games_processed += 1
+        event_odds_chunks, quota = fetch_event_player_props(session, event_id, matchup, markets_to_pull, bookmakers)
+        if quota:
+            last_quota = quota
+
+        # Collect per-book offers for each (matchup, player, prop_type)
+        for event_odds in event_odds_chunks:
+            for bookmaker in event_odds.get("bookmakers", []):
+                book_key = bookmaker.get("key", "")
+                if book_key not in bookmakers:
+                    continue
+
+                for market in bookmaker.get("markets", []):
+                    raw_market_key = market.get("key", "")
+                    prop_type = raw_market_key.replace("player_", "").upper()
+                    is_alternate = "alternate" in raw_market_key.lower()
+
+                    for outcome in market.get("outcomes", []):
+                        outcome_name = str(outcome.get("name", "")).strip()
+                        side = outcome_name.upper()
+
+                        if side in ("OVER", "UNDER"):
+                            player_name = normalize_name(outcome.get("description", "UNKNOWN"))
+                        else:
+                            player_name = normalize_name(outcome_name)
+                            side = "OVER"
+
+                        if not player_name or (nba_whitelist and player_name not in nba_whitelist):
+                            continue
+
+                        point = outcome.get("point", "")
+                        price = outcome.get("price", "")
+                        if point == "" or price == "":
+                            continue
+
+                        row_key = (
+                            (matchup, player_name, prop_type, float(point))
+                            if is_alternate
+                            else (matchup, player_name, prop_type)
+                        )
+
+                        if row_key not in merged_props:
+                            merged_props[row_key] = {
+                                "Game_Date": op_date,
+                                "Matchup": matchup,
+                                "Home_Team": home_team,
+                                "Away_Team": away_team,
+                                "Commence_Time_UTC": commence_time,
+                                "Spread_Home": game_lines_map.get(event_id, {}).get("Spread_Home", ""),
+                                "Game_Total": game_lines_map.get(event_id, {}).get("Game_Total", ""),
+                                "Player": player_name,
+                                "Prop Type": prop_type,
+                                "_offers": {},
+                            }
+
+                        offers = merged_props[row_key]["_offers"]
+                        if book_key not in offers:
+                            offers[book_key] = {"point": float(point), "over": "", "under": ""}
+                            book_line_counts[book_key] = book_line_counts.get(book_key, 0) + 1
+
+                        if float(offers[book_key]["point"]) == float(point):
+                            if side == "OVER":
+                                offers[book_key]["over"] = price
+                            elif side == "UNDER":
+                                offers[book_key]["under"] = price
+
+    print(f"[*] Processed {games_processed} NBA games scheduled for {op_date}.")
+
+    if merged_props:
+        final_rows = []
+        secondary_priority = [b for b in bookmakers if b != "betmgm"]
+
+        for rec in merged_props.values():
+            offers = rec.pop("_offers")
+            mgm = offers.get("betmgm", {})
+
+            # Pick best available non-BetMGM book (preferring 2-way lines with highest Over price)
+            best_b2_key = ""
+            best_b2 = {}
+            for b_key in secondary_priority:
+                if b_key in offers:
+                    cand = offers[b_key]
+                    if not best_b2_key:
+                        best_b2_key, best_b2 = b_key, cand
+                    elif cand.get("over") != "" and best_b2.get("over") != "":
+                        if float(cand["over"]) > float(best_b2["over"]):
+                            best_b2_key, best_b2 = b_key, cand
+
+            rec["Book1_Key"] = "betmgm"
+            rec["BetMGM_Milestone"] = mgm.get("point", "")
+            rec["BetMGM_Odds"] = mgm.get("over", "")
+            rec["BetMGM_Under_Odds"] = mgm.get("under", "")
+            rec["Book2_Key"] = best_b2_key
+            rec["Book2_Milestone"] = best_b2.get("point", "")
+            rec["Book2_Odds"] = best_b2.get("over", "")
+            rec["Book2_Under_Odds"] = best_b2.get("under", "")
+            final_rows.append(rec)
+
+        df = pd.DataFrame(final_rows).sort_values(by=["Matchup", "Player", "Prop Type"])
+        OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(OUTPUT_PATH, index=False, encoding="utf-8-sig")
+
+        counts_str = " | ".join(f"{k}: {v} lines" for k, v in book_line_counts.items())
+        print(f"\n[+] Success! Wrote {len(df)} merged player prop lines.")
+        print(f"    Book Coverage -> {counts_str}")
+        if book_line_counts.get("betmgm", 0) == 0:
+            print("    [i] Note: BetMGM has not posted player props in the API yet (typically drops morning of game day).")
+        print(f"[+] Output file: {OUTPUT_PATH}")
+    else:
+        print(f"\n[!] No active player props available for {bookmakers} on {op_date} yet.")
+
+    if last_quota:
+        print(
+            f"[*] API Quota -> Remaining: {last_quota['remaining']} | "
+            f"Used: {last_quota['used']} | Last Call Cost: {last_quota['last']}"
+        )
+    print("=" * 76)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Fetch NBA player props across multiple US bookmakers.")
+    parser.add_argument(
+        "--books",
+        type=str,
+        default=",".join(DEFAULT_BOOKS),
+        help="Comma-separated bookmaker keys (up to 10 costs 1 region; default: betmgm,draftkings,fanduel,williamhill_us).",
+    )
+    parser.add_argument(
+        "--markets",
+        type=str,
+        default=",".join(DEFAULT_MARKETS),
+        help="Comma-separated market keys (default: player_points,player_rebounds,player_assists,player_threes).",
+    )
+    parser.add_argument(
+        "--discover-all",
+        action="store_true",
+        help="Discover and fetch all posted player_* markets including alternates (uses extra quota).",
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        default="",
+        help="Optional target date in America/New_York (YYYY-MM-DD). Defaults to today.",
+    )
+    args = parser.parse_args()
+
+    book_list = [b.strip().lower() for b in args.books.split(",") if b.strip()][:10]
+    market_list = [m.strip() for m in args.markets.split(",") if m.strip()] if args.markets else DEFAULT_MARKETS
+    generate_dual_book_slate(
+        bookmakers=book_list,
+        markets=market_list,
+        discover_all=args.discover_all,
+        target_date=args.date or None,
+    )
