@@ -80,6 +80,7 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
                 "AST_L10": round(float(l10["AST"].mean()), 2),
                 "AST_STD_10": round(float(l10["AST"].std(ddof=1)), 2) if len(l10) > 1 else np.nan,
                 "FG3M_L5": round(float(l5["FG3M"].mean()), 2),
+                "FG3M_L10": round(float(l10["FG3M"].mean()), 2),
                 "FG3M_STD_10": round(float(l10["FG3M"].std(ddof=1)), 2) if len(l10) > 1 else np.nan,
                 "EFG_PCT_L5": round(efg_l5, 4) if not np.isnan(efg_l5) else np.nan,
             }

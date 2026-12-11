@@ -482,7 +482,13 @@ class UnifiedApexEngine:
                     dmat = xgb.DMatrix(np.array([feat_row]), feature_names=self.feature_cols)
                     raw_pred = self.xgb_models[market].predict(dmat)[0]
                     if self.is_quantile_model and hasattr(raw_pred, "__len__") and len(raw_pred) == len(self.quantiles):
-                        q_vec = [max(0.0, float(v)) for v in raw_pred]
+                        q_raw = [max(0.0, float(v)) for v in raw_pred]
+                        # Conformal dispersion stretch (1.08x around q50) for PTS/AST/REB (~76.7% -> ~80% coverage)
+                        if len(q_raw) == 5 and market in ("PTS", "AST", "REB"):
+                            q_med = q_raw[2]
+                            q_vec = [max(0.0, q_med + 1.08 * (v - q_med)) for v in q_raw]
+                        else:
+                            q_vec = q_raw
                         if len(q_vec) == 5:
                             mean_val = max(0.1, float(np.dot(q_vec, [0.15, 0.225, 0.25, 0.225, 0.15])))
                         else:
@@ -510,18 +516,18 @@ class UnifiedApexEngine:
             game_key = f"{player_team}@{opp_abbr}"
             if game_key in self.referee_mods:
                 rmod = self.referee_mods[game_key]
-                raw_ref = rmod.get(market, 1.0) * rmod.get("PACE", 1.0)
-                # Shrink heuristic crew-chief multiplier toward 1.0 (35% weight) to prevent uncalibrated drift
-                ref_mult = 1.0 + 0.35 * (raw_ref - 1.0)
-                if abs(ref_mult - 1.0) >= 0.003:
+                # PACE_STABLE & OPP_PACE are already in XGBoost; apply 15% damped market-specific crew modifier only
+                raw_ref = rmod.get(market, 1.0)
+                ref_mult = 1.0 + 0.15 * (raw_ref - 1.0)
+                if abs(ref_mult - 1.0) >= 0.002:
                     mean_val *= ref_mult
                     triggers.append(f"REF({ref_mult:.3f}x)")
 
             usg_pct = float(profile.get("USG_PCT_STABLE", 0.20))
             vacated_usg = self.team_vacated_usg.get(player_team, 0.0)
-            if vacated_usg >= 0.22 and usg_pct >= 0.18:
-                raw_vac = min(0.10, vacated_usg * 0.15)
-                mkt_scale = 0.25 if market == "REB" else 1.0
+            if vacated_usg >= 0.24 and usg_pct >= 0.18:
+                raw_vac = min(0.06, vacated_usg * 0.10)
+                mkt_scale = 0.25 if market in ("REB", "AST") else 0.75
                 vac_boost = 1.0 + (raw_vac * mkt_scale)
                 mean_val *= vac_boost
                 triggers.append(f"F09_VAC({vac_boost:.3f}x)")
@@ -533,14 +539,8 @@ class UnifiedApexEngine:
 
             garbage_share = float(profile.get("GARBAGE_SHOT_SHARE", 0.0) or 0.0)
             if market in ("PTS", "FG3M") and garbage_share > 0.25:
-                mean_val *= 0.94
+                mean_val *= 0.95
                 triggers.append(f"PBP_GARB({garbage_share:.0%})")
-
-            fouls_comm = float(profile.get("FOULS_COMMITTED_PG", 0.0) or 0.0)
-            if fouls_comm >= 3.6:
-                mean_val *= 0.96
-                std_val *= 1.10
-                triggers.append(f"PBP_FOUL({fouls_comm:.1f})")
 
             # Anti-Poisoning Governor: cap post-model drift to +/-25%
             shift = mean_val / max(0.1, baseline_mean)
