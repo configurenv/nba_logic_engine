@@ -25,7 +25,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from nba_api.stats.static import teams as nba_static_teams
-from scipy.interpolate import PchipInterpolator
 from scipy.optimize import brentq
 from scipy.stats import nbinom, poisson, skewnorm
 
@@ -184,10 +183,7 @@ def interp_quantile_over_prob(
         tail_rem = (1.0 - qs[-1]) * math.exp(-max(0.0, milestone - shifted[-1]) / span)
         cdf_val = 1.0 - tail_rem
     else:
-        try:
-            cdf_val = float(PchipInterpolator(shifted, qs)(milestone))
-        except Exception:
-            cdf_val = float(np.interp(milestone, shifted, qs))
+        cdf_val = float(np.interp(milestone, shifted, qs))
 
     return float(max(0.055, min(0.945, 1.0 - cdf_val)))
 
@@ -402,6 +398,11 @@ class UnifiedApexEngine:
             **opp_ctx,
         }
         cols = self.feature_cols or list(combined.keys())
+        if not getattr(self, "_warned_missing_feats", False):
+            missing = [c for c in cols if c not in combined]
+            if missing:
+                print(f"[!] Feature contract note: {len(missing)} manifest features defaulted to 0.0: {missing}")
+            self._warned_missing_feats = True
         return [float(combined.get(c, 0.0)) for c in cols]
 
     def run(self, include_alternates: bool = False, target_date: str = "") -> None:

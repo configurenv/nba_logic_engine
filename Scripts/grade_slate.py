@@ -105,29 +105,29 @@ def grade_date(slate_date: str) -> None:
                 day_hist = day_hist[com_dt.isna() | (cap_dt < com_dt)].copy()
             if not day_hist.empty:
                 day_hist["P_KEY"] = day_hist["Player"].apply(sanitize_name)
-                day_hist = day_hist.sort_values("Captured_At_UTC").drop_duplicates(
-                    subset=["P_KEY", "Prop Type"], keep="last"
-                )
+                day_hist = day_hist.sort_values("Captured_At_UTC")
                 mkt_rev = {"POINTS": "PTS", "REBOUNDS": "REB", "ASSISTS": "AST", "THREES": "FG3M"}
                 day_hist["Market"] = day_hist["Prop Type"].astype(str).str.upper().map(lambda x: mkt_rev.get(x, x))
                 clv_vals = []
                 for _, r in merged.iterrows():
-                    match = day_hist[(day_hist["P_KEY"] == r["P_KEY"]) & (day_hist["Market"] == r["Market"])]
+                    player_hist = day_hist[(day_hist["P_KEY"] == r["P_KEY"]) & (day_hist["Market"] == r["Market"])]
                     clv = np.nan
-                    if not match.empty:
-                        hrow = match.iloc[0]
-                        b_key = str(r.get("Book", "")).strip().lower()
-                        target_ms = float(r["Milestone"])
-                        candidates = []
+                    target_ms = float(r["Milestone"])
+                    b_key = str(r.get("Book", "")).strip().lower()
+                    for _, hrow in player_hist.iloc[::-1].iterrows():
+                        b2_key = str(hrow.get("Book2_Key", "")).strip().lower()
+                        book_candidates = []
                         if b_key == "betmgm":
-                            candidates.append(("BetMGM_Milestone", "BetMGM_Odds", "BetMGM_Under_Odds"))
-                        elif b_key == str(hrow.get("Book2_Key", "")).strip().lower():
-                            candidates.append(("Book2_Milestone", "Book2_Odds", "Book2_Under_Odds"))
-                        candidates.extend([
-                            ("BetMGM_Milestone", "BetMGM_Odds", "BetMGM_Under_Odds"),
-                            ("Book2_Milestone", "Book2_Odds", "Book2_Under_Odds"),
-                        ])
-                        for ms_col, o_col, u_col in candidates:
+                            book_candidates.append(("BetMGM_Milestone", "BetMGM_Odds", "BetMGM_Under_Odds"))
+                        elif b_key and b_key == b2_key:
+                            book_candidates.append(("Book2_Milestone", "Book2_Odds", "Book2_Under_Odds"))
+                        else:
+                            book_candidates.extend([
+                                ("BetMGM_Milestone", "BetMGM_Odds", "BetMGM_Under_Odds"),
+                                ("Book2_Milestone", "Book2_Odds", "Book2_Under_Odds"),
+                            ])
+                        matched = False
+                        for ms_col, o_col, u_col in book_candidates:
                             ms_val = pd.to_numeric(hrow.get(ms_col), errors="coerce")
                             if pd.isna(ms_val) or abs(float(ms_val) - target_ms) > 1e-6:
                                 continue
@@ -135,7 +135,10 @@ def grade_date(slate_date: str) -> None:
                             if fair_o is not None:
                                 close_p = fair_o if r["Side"] == "OVER" else (1.0 - fair_o)
                                 clv = round((close_p * 100.0) - float(r["NoVig_Prob_%"]), 2)
+                                matched = True
                                 break
+                        if matched:
+                            break
                     clv_vals.append(clv)
                 merged["CLV_Prob_Pts"] = clv_vals
 

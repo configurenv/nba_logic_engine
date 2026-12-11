@@ -159,6 +159,13 @@ def compile_pbp_features(master_data: dict) -> None:
                         rec["fouls_committed"] += 1
                     elif idx == 1:
                         rec["fouls_drawn"] += 1
+                    if "drawn by " in text_lower:
+                        drawn_raw = text_lower.split("drawn by ", 1)[1]
+                        drawn_raw = re.split(r"[.;(]|\n", drawn_raw)[0].strip()
+                        drawn_key = normalize_name(drawn_raw)
+                        if drawn_key and drawn_key != p_name:
+                            stats[drawn_key]["pbp_games"].add(eid)
+                            stats[drawn_key]["fouls_drawn"] += 1
 
     rows = []
     for p_name, d in stats.items():

@@ -49,7 +49,7 @@ def archive_current_state() -> None:
                 if c in combined.columns
             ]
             if dedup_cols:
-                combined = combined.drop_duplicates(subset=dedup_cols, keep="first")
+                combined = combined.sort_values("Captured_At_UTC").drop_duplicates(subset=dedup_cols, keep="last")
 
             combined.to_csv(LEDGER_FILE, index=False, encoding="utf-8-sig")
             print(f"[+] Archived {len(df)} prop rows -> {snap_prop.name} | Ledger total: {len(combined):,} unique lines.")
