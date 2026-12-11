@@ -51,7 +51,7 @@ def main() -> None:
         odds_cmd.extend(["--date", args.date])
 
     run_step("4/5 Dual-Book Two-Way Props Ingress", odds_cmd)
-    run_step("4.2/5 Archive Market Odds Snapshot", [PY, "ingestion/archive_market_snapshot.py"])
+    run_step("4.2/5 Archive Market Odds Snapshot", [PY, "ingestion/archive_market_snapshot.py", "--mode", "props"])
     ctx_cmd = [PY, "ingestion/update_daily_context.py"]
     if args.date:
         ctx_cmd.extend(["--date", args.date])
@@ -61,7 +61,7 @@ def main() -> None:
     if args.date:
         sim_cmd.extend(["--date", args.date])
     run_step("5/5 Quantile Apex EV Simulation", sim_cmd)
-    run_step("5.2/5 Archive Simulation Snapshot", [PY, "ingestion/archive_market_snapshot.py"])
+    run_step("5.2/5 Archive Simulation Snapshot", [PY, "ingestion/archive_market_snapshot.py", "--mode", "sim"])
     print("\n[+] Pipeline finished cleanly.")
 
 

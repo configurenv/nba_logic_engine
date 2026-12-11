@@ -114,24 +114,35 @@ def compile_pbp_features(master_data: dict) -> None:
 
     for eid, gdata in master_data.items():
         ath_map = gdata.get("athletes", {})
+        canon_by_norm = {normalize_name(v): v for v in ath_map.values() if v}
+        pending_foul = None  # (period, clock_val, foul_committer)
+
         for play in gdata.get("plays", []):
-            period = int(play.get("period", {}).get("number", 1) or 1)
-            home_sc = int(play.get("homeScore", 0) or 0)
-            away_sc = int(play.get("awayScore", 0) or 0)
+            period = int((play.get("period") or {}).get("number") or 1)
+            home_sc = int(play.get("homeScore") or 0)
+            away_sc = int(play.get("awayScore") or 0)
             margin = abs(home_sc - away_sc)
-            clock_val = float(play.get("clock", {}).get("value", 720.0) or 720.0)
+            raw_clk = (play.get("clock") or {}).get("value")
+            clock_val = 720.0 if raw_clk is None else float(raw_clk)
 
             # Garbage-time flag: Q4 with >=18 pt margin and <=4:00 remaining
             is_garbage = (period >= 4 and margin >= 18 and clock_val <= 240.0)
             is_clutch = (period >= 4 and margin <= 8 and clock_val <= 300.0)
 
-            text_lower = str(play.get("text", "")).lower()
+            text_raw = str(play.get("text", ""))
+            text_lower = text_raw.lower()
             is_shot = bool(play.get("shootingPlay", False))
             is_three = "three point" in text_lower or "3-pt" in text_lower
-            is_foul = "foul" in text_lower
+            is_ft = "free throw" in text_lower
+            is_ft_first = is_ft and ("1 of " in text_lower) and ("technical" not in text_lower)
+            is_foul = (
+                "foul" in text_lower
+                and not any(k in text_lower for k in ("technical", "delay", "overturned", "challenge", "defensive 3"))
+            )
 
             participants = play.get("participants") or []
-            for idx, part in enumerate(participants):
+            p_names = []
+            for part in participants:
                 if not isinstance(part, dict):
                     continue
                 ref = (part.get("athlete") or {}).get("$ref", "")
@@ -139,13 +150,31 @@ def compile_pbp_features(master_data: dict) -> None:
                     continue
                 aid = ref.split("/athletes/")[-1].split("?")[0]
                 p_name = ath_map.get(aid, "")
-                if not p_name:
-                    continue
+                if p_name:
+                    p_names.append(p_name)
 
+            # Expire pending foul once game clock or period moves
+            if pending_foul is not None:
+                pf_per, pf_clk, _ = pending_foul
+                if period != pf_per or abs(clock_val - pf_clk) > 1.0:
+                    pending_foul = None
+
+            # Attribute shooting/bonus foul drawn to the immediate same-clock FT 1-of-N shooter
+            if pending_foul is not None and is_ft_first and p_names:
+                _, _, pf_committer = pending_foul
+                ft_shooter = p_names[0]
+                if ft_shooter != pf_committer:
+                    stats[ft_shooter]["pbp_games"].add(eid)
+                    stats[ft_shooter]["fouls_drawn"] += 1
+                pending_foul = None
+
+            foul_drawer_recorded = False
+            foul_committer = ""
+            for idx, p_name in enumerate(p_names):
                 rec = stats[p_name]
                 rec["pbp_games"].add(eid)
 
-                if idx == 0 and is_shot:
+                if idx == 0 and is_shot and not is_ft:
                     if is_garbage:
                         rec["garbage_fga"] += 1
                     else:
@@ -157,16 +186,23 @@ def compile_pbp_features(master_data: dict) -> None:
                 if is_foul:
                     if idx == 0:
                         rec["fouls_committed"] += 1
+                        foul_committer = p_name
                     elif idx == 1:
                         rec["fouls_drawn"] += 1
-                    if "drawn by " in text_lower:
-                        drawn_raw = text_lower.split("drawn by ", 1)[1]
-                        drawn_raw = re.split(r"[.;(]|\n", drawn_raw)[0].strip()
-                        drawn_key = normalize_name(drawn_raw)
-                        if drawn_key and drawn_key != p_name:
-                            stats[drawn_key]["pbp_games"].add(eid)
-                            stats[drawn_key]["fouls_drawn"] += 1
+                        foul_drawer_recorded = True
 
+            if is_foul and not foul_drawer_recorded:
+                m_draws = re.search(r"\(([^()]+?)\s+draws\s+(?:the\s+)?foul\)", text_raw, flags=re.IGNORECASE)
+                m_drawn = re.search(r"drawn\s+by\s+([^.;(\n]+)", text_raw, flags=re.IGNORECASE)
+                drawn_raw = m_draws.group(1) if m_draws else (m_drawn.group(1) if m_drawn else "")
+                drawn_norm = normalize_name(drawn_raw)
+                drawn_key = canon_by_norm.get(drawn_norm, drawn_norm)
+                if drawn_key and drawn_key != foul_committer:
+                    stats[drawn_key]["pbp_games"].add(eid)
+                    stats[drawn_key]["fouls_drawn"] += 1
+                    pending_foul = None
+                else:
+                    pending_foul = (period, clock_val, foul_committer)
     rows = []
     for p_name, d in stats.items():
         gp = max(1, len(d["pbp_games"]))

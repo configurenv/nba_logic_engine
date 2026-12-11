@@ -182,8 +182,11 @@ def compile_quantum_intel() -> None:
             intel_df.get(f"{stat}_STD_10", pd.Series(std_fallback)).fillna(std_fallback), 2
         )
 
-    intel_df["MIN_L5"] = intel_df.get("MIN_L5", pd.Series(20.0)).fillna(20.0)
-    intel_df["MIN_L10"] = intel_df.get("MIN_L10", pd.Series(20.0)).fillna(20.0)
+    intel_df["MIN_L5"] = intel_df.get("MIN_L5", intel_df["MIN_STABLE"]).fillna(intel_df["MIN_STABLE"])
+    intel_df["MIN_L10"] = intel_df.get("MIN_L10", intel_df["MIN_STABLE"]).fillna(intel_df["MIN_STABLE"])
+    for pbp_col in ("GARBAGE_SHOT_SHARE", "CLUTCH_EVENTS_PG", "FOULS_COMMITTED_PG", "FOULS_DRAWN_PG"):
+        if pbp_col in intel_df.columns:
+            intel_df[pbp_col] = pd.to_numeric(intel_df[pbp_col], errors="coerce").fillna(0.0)
     intel_df["EFG_PCT_L5"] = intel_df.get("EFG_PCT_L5", intel_df["EFG_PCT_STABLE"]).fillna(intel_df["EFG_PCT_STABLE"])
     intel_df["EFG_DELTA_L5"] = np.round(intel_df["EFG_PCT_L5"] - intel_df["EFG_PCT_STABLE"], 4)
 

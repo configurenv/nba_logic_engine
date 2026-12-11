@@ -96,11 +96,89 @@ def build_training_matrix() -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    for col in ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FTA", "TOV", "IS_HOME"]:
+    for col in ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FTA", "OREB", "TOV", "IS_HOME"]:
         if col in logs.columns:
             logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(0.0)
         else:
             logs[col] = 0.0
+
+    logs["GAME_ID"] = logs["GAME_ID"].astype(str).str.strip().str.zfill(10)
+    if "TEAM_ABBREVIATION" in logs.columns:
+        logs["TEAM_ABBREVIATION"] = logs["TEAM_ABBREVIATION"].astype(str).str.strip().str.upper()
+    if "OPP_ABBR" in logs.columns:
+        logs["OPP_ABBR"] = logs["OPP_ABBR"].astype(str).str.strip().str.upper()
+
+    # Point-in-time team box totals & leak-free opponent ratings (Empirical Bayes k=5 prior)
+    if {"GAME_ID", "TEAM_ABBREVIATION", "OPP_ABBR"}.issubset(logs.columns):
+        tg = (
+            logs.groupby(["GAME_ID", "GAME_DATE_DT", "TEAM_ABBREVIATION", "OPP_ABBR"], as_index=False)
+            .agg(
+                TM_MIN=("MIN", "sum"),
+                TM_PTS=("PTS", "sum"),
+                TM_FGA=("FGA", "sum"),
+                TM_FTA=("FTA", "sum"),
+                TM_OREB=("OREB", "sum"),
+                TM_REB=("REB", "sum"),
+                TM_TOV=("TOV", "sum"),
+            )
+        )
+        tg["TM_USG_DENOM"] = tg["TM_FGA"] + 0.44 * tg["TM_FTA"] + tg["TM_TOV"]
+        tg["TM_POSS"] = np.maximum(1.0, tg["TM_FGA"] + 0.44 * tg["TM_FTA"] - tg["TM_OREB"] + tg["TM_TOV"])
+        tg_opp = tg[["GAME_ID", "TEAM_ABBREVIATION", "TM_PTS", "TM_POSS", "TM_REB"]].rename(
+            columns={
+                "TEAM_ABBREVIATION": "OPP_ABBR",
+                "TM_PTS": "OPP_PTS_G",
+                "TM_POSS": "OPP_POSS_G",
+                "TM_REB": "OPP_REB_G",
+            }
+        )
+        tg = tg.merge(tg_opp, on=["GAME_ID", "OPP_ABBR"], how="left")
+        tg["GAME_POSS"] = np.where(
+            pd.notna(tg["OPP_POSS_G"]),
+            0.5 * (tg["TM_POSS"] + tg["OPP_POSS_G"]),
+            tg["TM_POSS"],
+        )
+        tg["GAME_MIN"] = np.clip(tg["TM_MIN"] / 5.0, 48.0, 73.0)
+        tg["GAME_PACE"] = tg["GAME_POSS"] * (48.0 / tg["GAME_MIN"])
+        tg["GAME_DEF_RTG"] = 100.0 * (tg["OPP_PTS_G"].fillna(tg["TM_PTS"]) / np.maximum(1.0, tg["GAME_POSS"]))
+        tg["GAME_REB_PCT"] = tg["TM_REB"] / np.maximum(1.0, tg["TM_REB"] + tg["OPP_REB_G"].fillna(tg["TM_REB"]))
+
+        tg = tg.sort_values(["TEAM_ABBREVIATION", "GAME_DATE_DT", "GAME_ID"]).reset_index(drop=True)
+        t_gp_prior = tg.groupby("TEAM_ABBREVIATION", sort=False).cumcount().astype(float)
+        eb_k = 5.0
+        for g_col, prior_mu, out_col in [
+            ("GAME_DEF_RTG", 112.0, "PIT_DEF_RATING"),
+            ("GAME_PACE", 99.0, "PIT_PACE"),
+            ("GAME_REB_PCT", 0.50, "PIT_REB_PCT"),
+        ]:
+            prior_sum = (
+                tg.groupby("TEAM_ABBREVIATION", sort=False)[g_col]
+                .transform(lambda s: s.shift(1).expanding().sum())
+                .fillna(0.0)
+            )
+            tg[out_col] = (prior_sum + eb_k * prior_mu) / (t_gp_prior + eb_k)
+
+        logs = logs.merge(
+            tg[["GAME_ID", "TEAM_ABBREVIATION", "TM_MIN", "TM_USG_DENOM"]].drop_duplicates(
+                ["GAME_ID", "TEAM_ABBREVIATION"]
+            ),
+            on=["GAME_ID", "TEAM_ABBREVIATION"],
+            how="left",
+        )
+        opp_pit = tg[["GAME_ID", "TEAM_ABBREVIATION", "PIT_DEF_RATING", "PIT_PACE", "PIT_REB_PCT"]].rename(
+            columns={
+                "TEAM_ABBREVIATION": "OPP_ABBR",
+                "PIT_DEF_RATING": "OPP_DEF_RATING",
+                "PIT_PACE": "OPP_PACE",
+                "PIT_REB_PCT": "OPP_REB_PCT",
+            }
+        )
+        logs = logs.merge(
+            opp_pit.drop_duplicates(["GAME_ID", "OPP_ABBR"]),
+            on=["GAME_ID", "OPP_ABBR"],
+            how="left",
+        )
+        logs = logs.sort_values(["PLAYER_KEY", "GAME_DATE_DT", "GAME_ID"]).reset_index(drop=True)
 
     # Strictly prior-game shifted features (zero target leakage)
     grp = logs.groupby("PLAYER_KEY", sort=False)
@@ -116,11 +194,16 @@ def build_training_matrix() -> pd.DataFrame:
         logs[f"{stat}_STD10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=2).std(ddof=1))
         logs[f"{stat}_SEASON"] = s_grp.transform(lambda s: s.expanding(min_periods=1).mean())
 
-    # Point-in-time leak-free usage rate proxy (possessions used per minute vs team pace)
+    # Exact leak-free NBA USG% formula using team-game denominator (zero train/serve skew vs USG_PCT_ADVANCED)
     logs["_POSS_USED"] = logs["FGA"] + 0.44 * logs["FTA"] + logs["TOV"]
+    logs["_TM_MIN_5"] = pd.to_numeric(logs.get("TM_MIN", 240.0), errors="coerce").fillna(240.0) / 5.0
+    logs["_TM_USG_DENOM"] = pd.to_numeric(logs.get("TM_USG_DENOM", 111.5), errors="coerce").fillna(111.5)
+    grp = logs.groupby("PLAYER_KEY", sort=False)
     poss_sea = grp["_POSS_USED"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
     min_sea = grp["MIN"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    pit_usg = np.where(min_sea > 5.0, (poss_sea / min_sea) * (48.0 / 100.0), np.nan)
+    tm_min5_sea = grp["_TM_MIN_5"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    tm_usg_sea = grp["_TM_USG_DENOM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    pit_usg = np.where((min_sea > 5.0) & (tm_usg_sea > 10.0), (poss_sea * tm_min5_sea) / (min_sea * tm_usg_sea), np.nan)
     logs["PIT_USG_PROXY"] = np.clip(pit_usg, 0.05, 0.45)
 
     # Prior L5 vs season eFG% delta
@@ -147,29 +230,13 @@ def build_training_matrix() -> pd.DataFrame:
         avail = [c for c in profile_cols if c in intel.columns]
         logs = logs.merge(intel[avail].drop_duplicates("PLAYER_KEY"), on="PLAYER_KEY", how="left")
 
-    # Prefer point-in-time usage proxy over static end-of-period USG_PCT_STABLE to eliminate role-change leakage
+    # Prefer point-in-time exact USG% over static end-of-period USG_PCT_STABLE
     if "PIT_USG_PROXY" in logs.columns:
         logs["USG_PCT_STABLE"] = np.where(
             pd.notna(logs["PIT_USG_PROXY"]),
             logs["PIT_USG_PROXY"],
             logs.get("USG_PCT_STABLE", 0.20),
         )
-
-    # Merge opponent ratings from League_Advanced_Stats.csv
-    if TEAM_STATS_PATH.exists() and "OPP_ABBR" in logs.columns:
-        teams = pd.read_csv(TEAM_STATS_PATH, encoding="utf-8-sig")
-        teams.columns = [str(c).strip().upper() for c in teams.columns]
-        if "TEAM_ABBREVIATION" in teams.columns:
-            opp_df = teams[["TEAM_ABBREVIATION", "DEF_RATING", "PACE", "REB_PCT"]].rename(
-                columns={
-                    "TEAM_ABBREVIATION": "OPP_ABBR",
-                    "DEF_RATING": "OPP_DEF_RATING",
-                    "PACE": "OPP_PACE",
-                    "REB_PCT": "OPP_REB_PCT",
-                }
-            )
-            logs["OPP_ABBR"] = logs["OPP_ABBR"].astype(str).str.strip().str.upper()
-            logs = logs.merge(opp_df.drop_duplicates("OPP_ABBR"), on="OPP_ABBR", how="left")
 
     defaults = {
         "USG_PCT_STABLE": 0.20,
@@ -247,6 +314,22 @@ def train_quantile_models() -> None:
         q_mid = len(QUANTILES) // 2
         mae_q50 = float(np.mean(np.abs(y_va.values - val_preds[:, q_mid])))
         cov_80 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, -1])))
+
+        # Split-conformal multiplicative dispersion calibration on held-out val_split
+        target_cov = 0.80 * (1.0 + 1.0 / (len(y_va) + 1.0))
+        disp_scale = 1.0
+        cal_cov = cov_80
+        if market in ("PTS", "AST", "REB") and cov_80 < target_cov:
+            q_med_arr = val_preds[:, q_mid]
+            for s in np.linspace(1.00, 1.35, 71):
+                q_lo = np.maximum(0.0, q_med_arr + s * (val_preds[:, 0] - q_med_arr))
+                q_hi = np.maximum(0.0, q_med_arr + s * (val_preds[:, -1] - q_med_arr))
+                c_s = float(np.mean((y_va.values >= q_lo) & (y_va.values <= q_hi)))
+                disp_scale = float(s)
+                cal_cov = c_s
+                if c_s >= target_cov:
+                    break
+
         best_rounds = max(25, int(val_bst.best_iteration) + 1)
 
         dfull = xgb.QuantileDMatrix(df[FEATURE_COLUMNS], y_full)
@@ -259,10 +342,12 @@ def train_quantile_models() -> None:
             "best_rounds": best_rounds,
             "val_mae_q50": round(mae_q50, 3),
             "val_interval_coverage": round(cov_80, 3),
+            "dispersion_scale": round(disp_scale, 3),
+            "val_calibrated_coverage": round(cal_cov, 3),
         }
         print(
             f"[+] {market}: Saved {out_path.name} | Rounds={best_rounds} | "
-            f"Val Median MAE={mae_q50:.2f} | [q10, q90] Coverage={cov_80:.1%}"
+            f"Val Median MAE={mae_q50:.2f} | Raw Cov={cov_80:.1%} -> Cal Cov={cal_cov:.1%} (scale={disp_scale:.3f})"
         )
 
     manifest = {

@@ -204,13 +204,40 @@ def fetch_event_player_props(
     return all_responses, quota_headers
 
 
-def _score_secondary_offer(cand: dict) -> tuple[int, float]:
-    """Ranks 2-way offers strictly above 1-way offers, then by best Over American price."""
-    has_over = cand.get("over", "") != ""
-    has_under = cand.get("under", "") != ""
-    two_way_rank = 1 if (has_over and has_under) else 0
-    over_price = float(cand["over"]) if has_over else -9999.0
-    return (two_way_rank, over_price)
+def _imp_prob(american_val) -> float | None:
+    if american_val == "" or american_val is None:
+        return None
+    try:
+        o = float(american_val)
+        return 100.0 / (o + 100.0) if o > 0 else abs(o) / (abs(o) + 100.0)
+    except (ValueError, TypeError):
+        return None
+
+
+def _power_novig_over(over_val, under_val) -> float | None:
+    po, pu = _imp_prob(over_val), _imp_prob(under_val)
+    if po is None or pu is None or (po + pu) <= 0:
+        return None
+    if (po + pu) <= 1.0:
+        return po / (po + pu)
+    lo, hi = 0.1, 5.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if (po ** mid) + (pu ** mid) > 1.0:
+            lo = mid
+        else:
+            hi = mid
+    return float(po ** (0.5 * (lo + hi)))
+
+
+def _score_secondary_offer(cand: dict) -> tuple[int, float, float]:
+    """Ranks 2-way offers strictly above 1-way offers, then by lowest vig (overround), then Over price."""
+    po = _imp_prob(cand.get("over", ""))
+    pu = _imp_prob(cand.get("under", ""))
+    two_way_rank = 1 if (po is not None and pu is not None) else 0
+    neg_overround = -(po + pu) if two_way_rank == 1 else -9.99
+    over_price = float(cand["over"]) if po is not None else -9999.0
+    return (two_way_rank, round(neg_overround, 5), over_price)
 
 
 def generate_dual_book_slate(
@@ -364,6 +391,19 @@ def generate_dual_book_slate(
                     if not best_b2_key or _score_secondary_offer(cand) > _score_secondary_offer(best_b2):
                         best_b2_key, best_b2 = b_key, cand
 
+            # Multi-book consensus no-vig prior at modal 2-way milestone
+            pt_probs: dict[float, list[float]] = {}
+            for off in offers.values():
+                p_novig = _power_novig_over(off.get("over", ""), off.get("under", ""))
+                if p_novig is not None and off.get("point", "") != "":
+                    pt_probs.setdefault(float(off["point"]), []).append(p_novig)
+            cons_pt, cons_novig, cons_books = "", "", 0
+            if pt_probs:
+                best_pt, probs_list = max(pt_probs.items(), key=lambda kv: (len(kv[1]), -abs(kv[0])))
+                cons_pt = best_pt
+                cons_novig = round(sum(probs_list) / len(probs_list), 5)
+                cons_books = len(probs_list)
+
             rec["Book1_Key"] = "betmgm"
             rec["BetMGM_Milestone"] = mgm.get("point", "")
             rec["BetMGM_Odds"] = mgm.get("over", "")
@@ -372,6 +412,9 @@ def generate_dual_book_slate(
             rec["Book2_Milestone"] = best_b2.get("point", "")
             rec["Book2_Odds"] = best_b2.get("over", "")
             rec["Book2_Under_Odds"] = best_b2.get("under", "")
+            rec["Consensus_Milestone"] = cons_pt
+            rec["Consensus_NoVig_Over"] = cons_novig
+            rec["Consensus_Books"] = cons_books
             final_rows.append(rec)
 
         df = pd.DataFrame(final_rows).sort_values(by=["Matchup", "Player", "Prop Type"])

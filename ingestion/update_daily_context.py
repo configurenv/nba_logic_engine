@@ -63,9 +63,17 @@ def refresh_injuries(session) -> None:
             status = str(item.get("status", "")).upper().strip()
             if not p_name or not status:
                 continue
+            comment = f"{item.get('shortComment', '')} {item.get('longComment', '')}".upper()
             if "OUT" in status or "SUSP" in status:
                 norm_status, impact = "OUT", 1.0
-            elif any(k in status for k in ("QUESTIONABLE", "DOUBTFUL", "DAY-TO-DAY", "GTD")):
+            elif "DOUBTFUL" in status or ("DAY-TO-DAY" in status and "DOUBTFUL" in comment):
+                norm_status, impact = "DOUBTFUL", 0.75
+            elif any(k in status for k in ("QUESTIONABLE", "DAY-TO-DAY", "GTD")):
+                is_probable = any(
+                    k in comment for k in ("PROBABLE", "EXPECTED TO PLAY", "AVAILABLE TO PLAY", "WILL PLAY", "CLEARED TO PLAY")
+                ) and not any(k in comment for k in ("NOT EXPECTED TO PLAY", "UNAVAILABLE", "QUESTIONABLE", "DOUBTFUL"))
+                if is_probable:
+                    continue
                 norm_status, impact = "QUESTIONABLE", 0.5
             else:
                 continue
