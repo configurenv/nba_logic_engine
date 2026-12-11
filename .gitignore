@@ -51,3 +51,6 @@ Training_Data/*.csv
 AGENT_CONTEXT_PACK*.md
 PROJECT_INTELLIGENCE_REPORT*.md
 *.log
+
+# --- Time-Series Market Odds & Simulation History (Local Only) ---
+Logs/History/

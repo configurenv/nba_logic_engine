@@ -26,13 +26,14 @@ def main() -> None:
     parser.add_argument("--retrain", action="store_true", help="Retrain quantile XGBoost models before simulation.")
     parser.add_argument("--skip-nba", action="store_true", help="Skip NBA.com stat/log downloads and use cached CSVs.")
     parser.add_argument("--date", type=str, default="", help="Target slate date (YYYY-MM-DD in America/New_York).")
-    parser.add_argument("--side", choices=["over", "both"], default="over", help="Evaluate Overs only or both sides.")
+    parser.add_argument("--side", choices=["over", "both"], default="both", help="Evaluate both sides or Overs only.")
     parser.add_argument("--min-ev", type=float, default=0.025, help="Minimum no-vig EV edge threshold.")
     args = parser.parse_args()
 
     if not args.skip_nba:
         run_step("1/5 Player Season & Tracking Stats", [PY, "ingestion/extract_player_stats.py"])
         run_step("2/5 Game Logs & Team Advanced Ratings", [PY, "process/audit_league_forensics.py"])
+        run_step("2.5/5 Play-by-Play Situational Harvester", [PY, "ingestion/extract_play_by_play.py", "--days-back", "5"])
         run_step("3/5 Rolling Feature Refinery", [PY, "process/prepare_quantum_intel.py"])
 
     if args.retrain:
@@ -50,6 +51,7 @@ def main() -> None:
         odds_cmd.extend(["--date", args.date])
 
     run_step("4/5 Dual-Book Two-Way Props Ingress", odds_cmd)
+    run_step("4.2/5 Archive Market Odds Snapshot", [PY, "ingestion/archive_market_snapshot.py"])
     ctx_cmd = [PY, "ingestion/update_daily_context.py"]
     if args.date:
         ctx_cmd.extend(["--date", args.date])
@@ -59,6 +61,7 @@ def main() -> None:
     if args.date:
         sim_cmd.extend(["--date", args.date])
     run_step("5/5 Quantile Apex EV Simulation", sim_cmd)
+    run_step("5.2/5 Archive Simulation Snapshot", [PY, "ingestion/archive_market_snapshot.py"])
     print("\n[+] Pipeline finished cleanly.")
 
 

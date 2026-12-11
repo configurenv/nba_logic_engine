@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""
+NBA LOGIC ENGINE — DYNAMIC PLAY-BY-PLAY HARVESTER & SITUATIONAL EXTRACTOR (V3.1)
+Discovers completed 2026-27 NBA games via ESPN Scoreboard API (including today's finished games),
+incrementally caches raw plays in Logs/ALL_PLAYS_RAW_STAGING.json without re-fetching existing
+games, and exports per-player situational metrics to Logs/PBP_SITUATIONAL_FEATURES.csv.
+"""
+
+import argparse
+import gzip
+import json
+import re
+import time
+import unicodedata
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from curl_cffi import requests as curl_requests
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+LOGS_DIR = BASE_DIR / "Logs"
+STAGING_FILE = LOGS_DIR / "ALL_PLAYS_RAW_STAGING.json.gz"
+LEGACY_STAGING_FILE = LOGS_DIR / "ALL_PLAYS_RAW_STAGING.json"
+FEATURES_OUT = LOGS_DIR / "PBP_SITUATIONAL_FEATURES.csv"
+
+ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+ESPN_PLAYS = "https://sports.core.api.espn.com/v2/sports/basketball/leagues/nba/events/{}/competitions/{}/plays?limit=1000"
+NY_TZ = ZoneInfo("America/New_York")
+
+
+def normalize_name(name: str) -> str:
+    if not name:
+        return ""
+    decomposed = unicodedata.normalize("NFKD", str(name))
+    ascii_str = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"\s+", " ", ascii_str).strip().upper()
+
+
+def get_session():
+    return curl_requests.Session(impersonate="chrome120")
+
+
+def build_date_list(days_back: int = 7, start_date: str = "", end_date: str = "") -> list[datetime]:
+    """Builds an inclusive list of dates (most recent first) covering today through days_back or start..end."""
+    now_ny = datetime.now(NY_TZ).replace(tzinfo=None)
+    if start_date:
+        dt_start = datetime.strptime(start_date, "%Y-%m-%d")
+        dt_end = datetime.strptime(end_date, "%Y-%m-%d") if end_date else now_ny
+        span = max(0, (dt_end.date() - dt_start.date()).days)
+        return [dt_end - timedelta(days=i) for i in range(span + 1)]
+    # Include offset 0 (today's completed games) through days_back
+    return [now_ny - timedelta(days=offset) for offset in range(0, days_back + 1)]
+
+
+def discover_completed_events(session, date_list: list[datetime]) -> dict[str, dict]:
+    """Queries ESPN Scoreboard for completed games ('post' state) across the target dates."""
+    discovered = {}
+    for dt in date_list:
+        date_iso = dt.strftime("%Y-%m-%d")
+        date_compact = dt.strftime("%Y%m%d")
+        try:
+            resp = session.get(ESPN_SCOREBOARD, params={"dates": date_compact}, timeout=15)
+            if resp.status_code != 200:
+                continue
+            for ev in resp.json().get("events", []):
+                status_state = ev.get("status", {}).get("type", {}).get("state", "")
+                if status_state != "post":
+                    continue
+                eid = str(ev.get("id", ""))
+                name = ev.get("shortName", eid)
+                if eid:
+                    discovered[eid] = {"date": date_iso, "matchup": name}
+            time.sleep(0.35)
+        except Exception as exc:
+            print(f"[!] Scoreboard warning for {date_iso}: {exc}")
+    return discovered
+
+
+def extract_athlete_map(session, event_id: str) -> dict[str, str]:
+    """Builds athlete_id -> normalized full name map from ESPN game summary boxscore."""
+    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event={event_id}"
+    athlete_map = {}
+    try:
+        resp = session.get(url, timeout=15)
+        if resp.status_code != 200:
+            return athlete_map
+        for team_block in resp.json().get("boxscore", {}).get("players", []):
+            for stat_group in team_block.get("statistics", []):
+                for ath in stat_group.get("athletes", []):
+                    info = ath.get("athlete", {})
+                    aid = str(info.get("id", ""))
+                    disp = normalize_name(info.get("displayName", ""))
+                    if aid and disp:
+                        athlete_map[aid] = disp
+    except Exception:
+        pass
+    return athlete_map
+
+
+def compile_pbp_features(master_data: dict) -> None:
+    """Aggregates clean non-garbage-time volume, 4Q clutch share, and foul rates per player."""
+    stats = defaultdict(lambda: {
+        "pbp_games": set(),
+        "clean_fga": 0,
+        "clean_3pa": 0,
+        "garbage_fga": 0,
+        "q4_clutch_events": 0,
+        "fouls_committed": 0,
+        "fouls_drawn": 0,
+    })
+
+    for eid, gdata in master_data.items():
+        ath_map = gdata.get("athletes", {})
+        for play in gdata.get("plays", []):
+            period = int(play.get("period", {}).get("number", 1) or 1)
+            home_sc = int(play.get("homeScore", 0) or 0)
+            away_sc = int(play.get("awayScore", 0) or 0)
+            margin = abs(home_sc - away_sc)
+            clock_val = float(play.get("clock", {}).get("value", 720.0) or 720.0)
+
+            # Garbage-time flag: Q4 with >=18 pt margin and <=4:00 remaining
+            is_garbage = (period >= 4 and margin >= 18 and clock_val <= 240.0)
+            is_clutch = (period >= 4 and margin <= 8 and clock_val <= 300.0)
+
+            text_lower = str(play.get("text", "")).lower()
+            is_shot = bool(play.get("shootingPlay", False))
+            is_three = "three point" in text_lower or "3-pt" in text_lower
+            is_foul = "foul" in text_lower
+
+            participants = play.get("participants") or []
+            for idx, part in enumerate(participants):
+                if not isinstance(part, dict):
+                    continue
+                ref = (part.get("athlete") or {}).get("$ref", "")
+                if "/athletes/" not in ref:
+                    continue
+                aid = ref.split("/athletes/")[-1].split("?")[0]
+                p_name = ath_map.get(aid, "")
+                if not p_name:
+                    continue
+
+                rec = stats[p_name]
+                rec["pbp_games"].add(eid)
+
+                if idx == 0 and is_shot:
+                    if is_garbage:
+                        rec["garbage_fga"] += 1
+                    else:
+                        rec["clean_fga"] += 1
+                        if is_three:
+                            rec["clean_3pa"] += 1
+                if is_clutch and idx == 0:
+                    rec["q4_clutch_events"] += 1
+                if is_foul:
+                    if idx == 0:
+                        rec["fouls_committed"] += 1
+                    elif idx == 1:
+                        rec["fouls_drawn"] += 1
+
+    rows = []
+    for p_name, d in stats.items():
+        gp = max(1, len(d["pbp_games"]))
+        tot_fga = max(1, d["clean_fga"] + d["garbage_fga"])
+        rows.append({
+            "PLAYER_NAME": p_name,
+            "PBP_GP": len(d["pbp_games"]),
+            "CLEAN_FGA_PG": round(d["clean_fga"] / gp, 2),
+            "CLEAN_3PA_PG": round(d["clean_3pa"] / gp, 2),
+            "GARBAGE_SHOT_SHARE": round(d["garbage_fga"] / tot_fga, 3),
+            "CLUTCH_EVENTS_PG": round(d["q4_clutch_events"] / gp, 2),
+            "FOULS_COMMITTED_PG": round(d["fouls_committed"] / gp, 2),
+            "FOULS_DRAWN_PG": round(d["fouls_drawn"] / gp, 2),
+        })
+
+    if rows:
+        df = pd.DataFrame(rows).sort_values("PLAYER_NAME")
+        df.to_csv(FEATURES_OUT, index=False, encoding="utf-8-sig")
+        print(f"[+] Exported {len(df)} player situational PBP profiles -> {FEATURES_OUT}")
+
+
+def run_harvest(
+    days_back: int = 7,
+    start_date: str = "",
+    end_date: str = "",
+    force_refresh: bool = False,
+    rebuild_only: bool = False,
+) -> None:
+    print("=" * 72)
+    print("NBA LOGIC ENGINE: DYNAMIC PLAY-BY-PLAY HARVESTER (V3.1)")
+    print("=" * 72)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    master_data = {}
+    if STAGING_FILE.exists():
+        try:
+            with gzip.open(STAGING_FILE, "rt", encoding="utf-8") as fh:
+                master_data = json.load(fh)
+        except Exception:
+            master_data = {}
+    elif LEGACY_STAGING_FILE.exists():
+        try:
+            master_data = json.loads(LEGACY_STAGING_FILE.read_text(encoding="utf-8"))
+            with gzip.open(STAGING_FILE, "wt", encoding="utf-8") as fh:
+                json.dump(master_data, fh)
+            LEGACY_STAGING_FILE.unlink()
+            print(f"[+] Migrated legacy staging JSON -> {STAGING_FILE.name}")
+        except Exception:
+            master_data = {}
+
+    if rebuild_only:
+        print(f"[*] Rebuilding PBP features offline from {len(master_data)} cached games...")
+        compile_pbp_features(master_data)
+        print("=" * 72)
+        return
+
+    date_list = build_date_list(days_back=days_back, start_date=start_date, end_date=end_date)
+    session = get_session()
+    target_events = discover_completed_events(session, date_list)
+    print(f"[*] Discovered {len(target_events)} completed NBA games across {len(date_list)} date(s) ({len(master_data)} already cached).")
+
+    new_count = 0
+    skipped_count = 0
+    for eid, meta in target_events.items():
+        if not force_refresh and eid in master_data and master_data[eid].get("plays"):
+            skipped_count += 1
+            continue
+
+        print(f"[*] Pulling PBP stream: {meta['date']} {meta['matchup']} (ESPN {eid})...")
+        ath_map = extract_athlete_map(session, eid)
+        resp = session.get(ESPN_PLAYS.format(eid, eid), timeout=20)
+        if resp.status_code == 200:
+            plays = resp.json().get("items", [])
+            master_data[eid] = {
+                "date": meta["date"],
+                "matchup": meta["matchup"],
+                "athletes": ath_map,
+                "plays": plays,
+            }
+            new_count += 1
+            print(f"    [+] Captured {len(plays)} plays ({len(ath_map)} players mapped).")
+        else:
+            print(f"    [!] HTTP {resp.status_code} on event {eid}")
+        time.sleep(0.75)
+
+    if new_count > 0 or not FEATURES_OUT.exists():
+        with gzip.open(STAGING_FILE, "wt", encoding="utf-8") as fh:
+            json.dump(master_data, fh)
+        print(f"[+] Updated staging cache (+{new_count} new, {skipped_count} skipped, {len(master_data)} total) -> {STAGING_FILE}")
+        compile_pbp_features(master_data)
+    else:
+        print(f"[+] PBP cache already up to date ({skipped_count} games already cached).")
+    print("=" * 72)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Harvest 2026-27 NBA play-by-play and extract situational features.")
+    parser.add_argument("--days-back", type=int, default=7, help="Number of past days including today to check (default: 7).")
+    parser.add_argument("--start-date", type=str, default="", help="Start date YYYY-MM-DD for historical backfill (e.g., 2026-10-20).")
+    parser.add_argument("--end-date", type=str, default="", help="End date YYYY-MM-DD (defaults to today when --start-date is used).")
+    parser.add_argument("--season-start", action="store_true", help="Shortcut to backfill all missing games from 2026-10-20 to today.")
+    parser.add_argument("--force-refresh", action="store_true", help="Re-download plays even if event ID is already in staging JSON.")
+    parser.add_argument("--rebuild-only", action="store_true", help="Recompute PBP_SITUATIONAL_FEATURES.csv offline from cached JSON.")
+    args = parser.parse_args()
+
+    s_date = "2026-10-20" if args.season_start else args.start_date
+    run_harvest(
+        days_back=args.days_back,
+        start_date=s_date,
+        end_date=args.end_date,
+        force_refresh=args.force_refresh,
+        rebuild_only=args.rebuild_only,
+    )

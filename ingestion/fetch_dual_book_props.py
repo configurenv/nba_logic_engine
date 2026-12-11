@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-NBA LOGIC ENGINE — MULTI-BOOKMAKER DAILY PLAYER PROPS INGRESS (V6.0)
+NBA LOGIC ENGINE — MULTI-BOOKMAKER DAILY PLAYER PROPS INGRESS (V6.1)
 Default Books: betmgm,draftkings,fanduel,williamhill_us (1-region quota cost)
-Outputs:       Prop Master/hybrid_prop_master.csv (BetMGM + Best Sharp Book two-way odds)
+Outputs:       Prop Master/hybrid_prop_master.csv (BetMGM + Best Sharp 2-Way Book odds)
 """
 
 import argparse
@@ -204,17 +204,27 @@ def fetch_event_player_props(
     return all_responses, quota_headers
 
 
+def _score_secondary_offer(cand: dict) -> tuple[int, float]:
+    """Ranks 2-way offers strictly above 1-way offers, then by best Over American price."""
+    has_over = cand.get("over", "") != ""
+    has_under = cand.get("under", "") != ""
+    two_way_rank = 1 if (has_over and has_under) else 0
+    over_price = float(cand["over"]) if has_over else -9999.0
+    return (two_way_rank, over_price)
+
+
 def generate_dual_book_slate(
     bookmakers: list[str],
     markets: list[str] | None = None,
     discover_all: bool = False,
     target_date: str | None = None,
+    allow_live: bool = False,
 ) -> None:
     api_key = load_api_key()
     session = build_session(api_key)
 
     print("=" * 76)
-    print("NBA LOGIC ENGINE: MULTI-BOOKMAKER PLAYER PROPS INGRESS (V6.0)")
+    print("NBA LOGIC ENGINE: MULTI-BOOKMAKER PLAYER PROPS INGRESS (V6.1)")
     print(f"Bookmakers Queried ({len(bookmakers)}): {', '.join(bookmakers)}")
     print("=" * 76)
 
@@ -239,13 +249,18 @@ def generate_dual_book_slate(
         event_id = event.get("id")
         commence_time = event.get("commence_time", "")
 
+        now_utc = datetime.now(timezone.utc)
         try:
             utc_dt = datetime.strptime(commence_time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
             event_date_ny = utc_dt.astimezone(NY_TZ).strftime("%Y-%m-%d")
         except ValueError:
+            utc_dt = None
             event_date_ny = ""
 
         if event_date_ny != op_date:
+            continue
+        is_live = 1 if (utc_dt is not None and utc_dt <= now_utc) else 0
+        if not allow_live and is_live == 1:
             continue
 
         away_team = event.get("away_team", "").upper().strip()
@@ -270,7 +285,6 @@ def generate_dual_book_slate(
         if quota:
             last_quota = quota
 
-        # Collect per-book offers for each (matchup, player, prop_type)
         for event_odds in event_odds_chunks:
             for bookmaker in event_odds.get("bookmakers", []):
                 book_key = bookmaker.get("key", "")
@@ -313,6 +327,7 @@ def generate_dual_book_slate(
                                 "Home_Team": home_team,
                                 "Away_Team": away_team,
                                 "Commence_Time_UTC": commence_time,
+                                "Is_Live": is_live,
                                 "Spread_Home": game_lines_map.get(event_id, {}).get("Spread_Home", ""),
                                 "Game_Total": game_lines_map.get(event_id, {}).get("Game_Total", ""),
                                 "Player": player_name,
@@ -341,17 +356,13 @@ def generate_dual_book_slate(
             offers = rec.pop("_offers")
             mgm = offers.get("betmgm", {})
 
-            # Pick best available non-BetMGM book (preferring 2-way lines with highest Over price)
             best_b2_key = ""
             best_b2 = {}
             for b_key in secondary_priority:
                 if b_key in offers:
                     cand = offers[b_key]
-                    if not best_b2_key:
+                    if not best_b2_key or _score_secondary_offer(cand) > _score_secondary_offer(best_b2):
                         best_b2_key, best_b2 = b_key, cand
-                    elif cand.get("over") != "" and best_b2.get("over") != "":
-                        if float(cand["over"]) > float(best_b2["over"]):
-                            best_b2_key, best_b2 = b_key, cand
 
             rec["Book1_Key"] = "betmgm"
             rec["BetMGM_Milestone"] = mgm.get("point", "")
@@ -403,6 +414,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Discover and fetch all posted player_* markets including alternates (uses extra quota).",
     )
+    parser.add_argument("--allow-live", action="store_true", help="Include events already commenced (in-play).")
     parser.add_argument(
         "--date",
         type=str,
@@ -418,4 +430,5 @@ if __name__ == "__main__":
         markets=market_list,
         discover_all=args.discover_all,
         target_date=args.date or None,
+        allow_live=args.allow_live,
     )

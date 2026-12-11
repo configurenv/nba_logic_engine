@@ -1,6 +1,6 @@
 {
-  "trained_at": "2026-12-10 11:48:44",
-  "model_type": "xgb_quantile_v3",
+  "trained_at": "2026-12-10 21:58:22",
+  "model_type": "xgb_quantile_v3_1",
   "quantiles": [
     0.1,
     0.25,
@@ -29,6 +29,9 @@
     "AST_STD10",
     "AST_SEASON",
     "FG3M_L5",
+    "FG3M_L10",
+    "FG3M_STD10",
+    "FG3M_SEASON",
     "EFG_DELTA_L5",
     "USG_PCT_STABLE",
     "PACE_STABLE",
@@ -41,24 +44,24 @@
   ],
   "validation_metrics": {
     "PTS": {
-      "best_rounds": 139,
-      "val_mae_q50": 4.45,
-      "val_interval_coverage": 0.752
+      "best_rounds": 142,
+      "val_mae_q50": 4.498,
+      "val_interval_coverage": 0.766
     },
     "AST": {
-      "best_rounds": 162,
-      "val_mae_q50": 1.291,
-      "val_interval_coverage": 0.782
+      "best_rounds": 199,
+      "val_mae_q50": 1.267,
+      "val_interval_coverage": 0.77
     },
     "REB": {
-      "best_rounds": 116,
-      "val_mae_q50": 1.854,
-      "val_interval_coverage": 0.781
+      "best_rounds": 109,
+      "val_mae_q50": 1.876,
+      "val_interval_coverage": 0.765
     },
     "FG3M": {
-      "best_rounds": 174,
-      "val_mae_q50": 0.858,
-      "val_interval_coverage": 0.782
+      "best_rounds": 197,
+      "val_mae_q50": 0.843,
+      "val_interval_coverage": 0.831
     }
   }
 }

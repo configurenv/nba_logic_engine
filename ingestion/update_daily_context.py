@@ -6,6 +6,7 @@ assignments so Logs/Injury_report.csv and Logs/Referee_Tracker_V2.csv stay curre
 """
 
 import argparse
+import io
 import re
 import unicodedata
 from datetime import datetime
@@ -90,7 +91,16 @@ def refresh_referees(session, target_date: str) -> None:
         print(f"[!] Referee page HTTP {resp.status_code}; keeping existing Referee_Tracker_V2.csv")
         return
 
-    tables = pd.read_html(resp.text)
+    expected_banner = datetime.strptime(target_date, "%Y-%m-%d").strftime("%B %d, %Y").replace(" 0", " ")
+    if expected_banner.lower() not in resp.text.lower():
+        print(f"[!] Referee page does not show '{expected_banner}' yet; keeping existing Referee_Tracker_V2.csv")
+        return
+
+    try:
+        tables = pd.read_html(io.StringIO(resp.text), flavor="lxml")
+    except Exception as exc:
+        print(f"[!] Could not parse referee table ({exc}); keeping existing Referee_Tracker_V2.csv")
+        return
     if not tables:
         return
     nba_tbl = tables[0]
@@ -102,11 +112,30 @@ def refresh_referees(session, target_date: str) -> None:
     )
     existing = existing[existing["Date"].astype(str).str.strip() != target_date]
 
+    team_map = build_team_map()
+    team_map.update({
+        "L.A. LAKERS": "LAL",
+        "L.A. CLIPPERS": "LAC",
+        "LOS ANGELES LAKERS": "LAL",
+        "LOS ANGELES CLIPPERS": "LAC",
+        "NEW YORK": "NYK",
+        "NEW ORLEANS": "NOP",
+        "BROOKLYN": "BKN",
+        "OKLAHOMA CITY": "OKC",
+        "PHOENIX": "PHX",
+        "GOLDEN STATE": "GSW",
+        "SAN ANTONIO": "SAS",
+    })
+
     new_rows = []
     for _, r in nba_tbl.iterrows():
-        raw_game = re.sub(r"\s+", "", str(r.get("Game", "")).upper())
+        raw_game = re.sub(r"\s+", " ", str(r.get("Game", "")).upper()).strip()
         if "@" not in raw_game:
             continue
+        away_raw, home_raw = [p.strip() for p in raw_game.split("@", 1)]
+        away_abbr = team_map.get(away_raw, away_raw.replace(".", "")[:3])
+        home_abbr = team_map.get(home_raw, home_raw.replace(".", "")[:3])
+        norm_game = f"{away_abbr}@{home_abbr}"
         cc = re.sub(r"\s*\(#\d+\)", "", str(r.get("Crew Chief", ""))).strip()
         ref = re.sub(r"\s*\(#\d+\)", "", str(r.get("Referee", ""))).strip()
         pts_mod = 1.03 if cc in ("Marc Davis", "Scott Foster", "John Goble", "James Williams") else (
@@ -117,7 +146,7 @@ def refresh_referees(session, target_date: str) -> None:
         new_rows.append({
             "Crew Chief": cc,
             "Referee": ref,
-            "Game": raw_game,
+            "Game": norm_game,
             "Date": target_date,
             "Pace_Factor": pace,
             "PTS_Modifier": pts_mod,

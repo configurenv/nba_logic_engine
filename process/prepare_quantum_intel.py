@@ -149,6 +149,16 @@ def compile_quantum_intel() -> None:
 
     intel_df = intel_df.drop_duplicates(subset=["PLAYER_NAME"])
 
+    # Merge Situational Play-by-Play Features (if harvested)
+    pbp_path = LOGS_DIR / "PBP_SITUATIONAL_FEATURES.csv"
+    if pbp_path.exists():
+        pbp_df = pd.read_csv(pbp_path, encoding="utf-8-sig")
+        pbp_df.columns = [str(c).strip().upper() for c in pbp_df.columns]
+        pbp_df["PLAYER_NAME"] = pbp_df["PLAYER_NAME"].apply(normalize_name)
+        pbp_cols = [c for c in ["PLAYER_NAME", "GARBAGE_SHOT_SHARE", "CLUTCH_EVENTS_PG", "FOULS_COMMITTED_PG", "FOULS_DRAWN_PG"] if c in pbp_df.columns]
+        intel_df = intel_df.merge(pbp_df[pbp_cols].drop_duplicates("PLAYER_NAME"), on="PLAYER_NAME", how="left")
+        print(f"[+] Merged situational PBP features from {pbp_path.name}")
+
     # Merge L5/L10 Rolling Game Log Features
     rolling_df = compute_rolling_game_features(GAME_LOGS_PATH)
     if not rolling_df.empty:

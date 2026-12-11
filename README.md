@@ -2,7 +2,7 @@
 
 A quantitative NBA player-prop modeling, multi-book odds ingestion, and no-vig expected value (EV) simulation pipeline for the **2026–2027 NBA season**.
 
-The system harvests league-wide box scores, player tracking telemetry, and team advanced ratings from NBA.com, trains conditional quantile XGBoost models (`[q15, q50, q85]`) across **Points (`PTS`)**, **Rebounds (`REB`)**, **Assists (`AST`)**, and **Three-Pointers Made (`FG3M`)**, ingests live two-way player prop markets across major US sportsbooks via The Odds API v4, and ranks positive-EV selections using skew-normal probability curves and domain-specific risk guardrails.
+The system harvests league-wide box scores, player tracking telemetry, and team advanced ratings from NBA.com, trains 5-quantile XGBoost models (`[0.10, 0.25, 0.50, 0.75, 0.90]`) across **Points (`PTS`)**, **Rebounds (`REB`)**, **Assists (`AST`)**, and **Three-Pointers Made (`FG3M`)**, ingests live two-way player prop markets across major US sportsbooks via The Odds API v4, and ranks positive-EV selections using PCHIP empirical quantile interpolation, logarithmic opinion pooling, and domain-specific risk guardrails.
 
 ---
 
@@ -27,7 +27,7 @@ nba_logic_engine/
 │   ├── grade_slate.py                  # Post-slate box-score grader (MAE, Brier score, flat-1u ROI)
 │   └── full_season_backtest.py         # Historical season stress-test simulator
 ├── Models/
-│   ├── model_feature_manifest.json     # 29-feature contract & validation metrics
+│   ├── model_feature_manifest.json     # 32-feature contract & validation metrics
 │   └── omega_actual_*_brain.json       # Trained quantile XGBoost models (pts, ast, reb, fg3m)
 ├── Logs/                               # Runtime telemetry, injury/referee trackers & daily simulations
 ├── Prop Master/                        # Active multi-book prop board (hybrid_prop_master.csv)

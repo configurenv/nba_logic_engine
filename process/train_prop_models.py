@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V2.0)
+NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V3.1)
 Inputs:
   - Logs/Forensic_Game_Logs.csv
   - Logs/QUANTUM_STABILIZED_INTEL.csv
   - Logs/League_Advanced_Stats.csv
 Outputs:
-  - Models/omega_actual_{pts,ast,reb}_brain.json
+  - Models/omega_actual_{pts,ast,reb,fg3m}_brain.json
   - Models/model_feature_manifest.json
 """
 
@@ -57,6 +57,9 @@ FEATURE_COLUMNS = [
     "AST_STD10",
     "AST_SEASON",
     "FG3M_L5",
+    "FG3M_L10",
+    "FG3M_STD10",
+    "FG3M_SEASON",
     "EFG_DELTA_L5",
     "USG_PCT_STABLE",
     "PACE_STABLE",
@@ -93,7 +96,7 @@ def build_training_matrix() -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    for col in ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "IS_HOME"]:
+    for col in ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FTA", "TOV", "IS_HOME"]:
         if col in logs.columns:
             logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(0.0)
         else:
@@ -113,6 +116,13 @@ def build_training_matrix() -> pd.DataFrame:
         logs[f"{stat}_STD10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=2).std(ddof=1))
         logs[f"{stat}_SEASON"] = s_grp.transform(lambda s: s.expanding(min_periods=1).mean())
 
+    # Point-in-time leak-free usage rate proxy (possessions used per minute vs team pace)
+    logs["_POSS_USED"] = logs["FGA"] + 0.44 * logs["FTA"] + logs["TOV"]
+    poss_sea = grp["_POSS_USED"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    min_sea = grp["MIN"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+    pit_usg = np.where(min_sea > 5.0, (poss_sea / min_sea) * (48.0 / 100.0), np.nan)
+    logs["PIT_USG_PROXY"] = np.clip(pit_usg, 0.05, 0.45)
+
     # Prior L5 vs season eFG% delta
     fgm_l5 = grp["FGM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
     fg3m_l5 = grp["FG3M"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
@@ -125,10 +135,10 @@ def build_training_matrix() -> pd.DataFrame:
     efg_sea = np.where(fga_sea > 0, (fgm_sea + 0.5 * fg3m_sea) / fga_sea, 0.52)
     logs["EFG_DELTA_L5"] = efg_l5 - efg_sea
 
-    for stat, fallback in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75)]:
+    for stat, fallback in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75), ("FG3M", 0.95)]:
         logs[f"{stat}_STD10"] = logs[f"{stat}_STD10"].fillna(np.maximum(fallback, logs[f"{stat}_SEASON"] * 0.28))
 
-    # Merge player profile features from QUANTUM_STABILIZED_INTEL.csv
+    # Merge player tracking profile features from QUANTUM_STABILIZED_INTEL.csv
     if INTEL_PATH.exists():
         intel = pd.read_csv(INTEL_PATH, encoding="utf-8-sig")
         intel.columns = [str(c).strip().upper() for c in intel.columns]
@@ -136,6 +146,14 @@ def build_training_matrix() -> pd.DataFrame:
         profile_cols = ["PLAYER_KEY", "USG_PCT_STABLE", "PACE_STABLE", "KINETIC_RATIO", "FDI", "WHISTLE_MULTIPLIER"]
         avail = [c for c in profile_cols if c in intel.columns]
         logs = logs.merge(intel[avail].drop_duplicates("PLAYER_KEY"), on="PLAYER_KEY", how="left")
+
+    # Prefer point-in-time usage proxy over static end-of-period USG_PCT_STABLE to eliminate role-change leakage
+    if "PIT_USG_PROXY" in logs.columns:
+        logs["USG_PCT_STABLE"] = np.where(
+            pd.notna(logs["PIT_USG_PROXY"]),
+            logs["PIT_USG_PROXY"],
+            logs.get("USG_PCT_STABLE", 0.20),
+        )
 
     # Merge opponent ratings from League_Advanced_Stats.csv
     if TEAM_STATS_PATH.exists() and "OPP_ABBR" in logs.columns:
@@ -169,7 +187,6 @@ def build_training_matrix() -> pd.DataFrame:
         else:
             logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(val)
 
-    # Require >= 3 prior games so rolling features are populated
     trainable = logs[logs["GP_PRIOR"] >= 3.0].copy()
     for col in FEATURE_COLUMNS:
         trainable[col] = pd.to_numeric(trainable[col], errors="coerce").fillna(0.0)
@@ -179,7 +196,7 @@ def build_training_matrix() -> pd.DataFrame:
 
 def train_quantile_models() -> None:
     print("=" * 78)
-    print("NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V2.0)")
+    print("NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V3.1)")
     print("=" * 78)
 
     if not XGB_AVAILABLE:
@@ -229,10 +246,9 @@ def train_quantile_models() -> None:
         val_preds = val_bst.predict(xgb.DMatrix(val_split[FEATURE_COLUMNS], feature_names=FEATURE_COLUMNS))
         q_mid = len(QUANTILES) // 2
         mae_q50 = float(np.mean(np.abs(y_va.values - val_preds[:, q_mid])))
-        cov_70 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, -1])))
+        cov_80 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, -1])))
         best_rounds = max(25, int(val_bst.best_iteration) + 1)
 
-        # Refit on all available 2026-27 games up to yesterday
         dfull = xgb.QuantileDMatrix(df[FEATURE_COLUMNS], y_full)
         final_bst = xgb.train(params, dfull, num_boost_round=best_rounds, verbose_eval=False)
 
@@ -242,16 +258,16 @@ def train_quantile_models() -> None:
         metrics_summary[market] = {
             "best_rounds": best_rounds,
             "val_mae_q50": round(mae_q50, 3),
-            "val_interval_coverage": round(cov_70, 3),
+            "val_interval_coverage": round(cov_80, 3),
         }
         print(
             f"[+] {market}: Saved {out_path.name} | Rounds={best_rounds} | "
-            f"Val Median MAE={mae_q50:.2f} | [q15, q85] Coverage={cov_70:.1%}"
+            f"Val Median MAE={mae_q50:.2f} | [q10, q90] Coverage={cov_80:.1%}"
         )
 
     manifest = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "model_type": "xgb_quantile_v3",
+        "model_type": "xgb_quantile_v3_1",
         "quantiles": QUANTILES,
         "features": FEATURE_COLUMNS,
         "validation_metrics": metrics_summary,

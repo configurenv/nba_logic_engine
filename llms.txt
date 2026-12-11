@@ -1,0 +1,33 @@
+# NBA Logic Engine
+
+> Quantitative NBA player-prop modeling, multi-book two-way odds ingestion, and no-vig expected value (EV) simulation pipeline for the 2026-2027 NBA season (Python 3.14.4). Trains 32-feature quantile XGBoost models (`quantiles=[0.1, 0.25, 0.5, 0.75, 0.9]`) across PTS, REB, AST, and FG3M.
+
+## Quickstart Commands
+- `python run_pipeline.py` — Run the full daily ingestion, feature refinery, odds ingress, context sync, and quantile EV simulation pipeline.
+- `python run_pipeline.py --skip-nba --date YYYY-MM-DD` — Refresh odds, injuries, referees, and EV simulation for a target date using cached NBA stats.
+- `python run_pipeline.py --retrain` — Retrain all four quantile XGBoost models before running daily simulation.
+- `python Scripts/grade_slate.py --date YYYY-MM-DD` — Grade simulated slate against actual box scores (MAE, Brier score, LogLoss, CLV, flat-1u ROI).
+- `python build_agent_context.py --compress` — Regenerate `AGENT_CONTEXT_PACK.md` and `llms.txt` with AST-compressed code signatures.
+- `python build_agent_context.py --strict-secrets` — Audit codebase and Git index for hardcoded API keys or tracked `.env` files before pushing to GitHub.
+
+## Core Pipeline Scripts
+- [Scripts/full_season_backtest.py](Scripts/full_season_backtest.py): Outputs: Full_Season_Calibrated_Backtest_*.csv
+- [Scripts/grade_slate.py](Scripts/grade_slate.py): Usage: python Scripts/grade_slate.py --date 2026-12-10
+- [Scripts/run_daily_apex_ev.py](Scripts/run_daily_apex_ev.py): Inputs: Prop Master/hybrid_prop_master.csv Logs/QUANTUM_STABILIZED_INTEL.csv Logs/League_Advanced_Stats.csv Logs/Injury_report.csv Logs/Referee_Tracker_V2.csv Models/model_feature_manifest.json Models/omega_actual_{pts,ast,reb,fg3m}_brain.json Outputs: Logs/Simulations/APEX_SLATE_<DATE>.csv Logs/Simulations/PARLAY_EV_SELECTIONS_<DATE>.csv
+- [ingestion/archive_market_snapshot.py](ingestion/archive_market_snapshot.py): Appends every prop fetch into Logs/History/market_odds_history.csv and saves timestamped snapshots under Logs/History/snapshots/ without overwriting prior runs.
+- [ingestion/extract_play_by_play.py](ingestion/extract_play_by_play.py): Discovers completed 2026-27 NBA games via ESPN Scoreboard API (including today's finished games), incrementally caches raw plays in Logs/ALL_PLAYS_RAW_STAGING.json.gz without re-fetching existing games, and exports per-player situational metrics to Logs/PBP_SITUATIONAL_FEATURES.csv.
+- [ingestion/extract_player_stats.py](ingestion/extract_player_stats.py): Outputs: REGULAR_SEASON_MASTER_TELEMETRY.csv
+- [ingestion/fetch_dual_book_props.py](ingestion/fetch_dual_book_props.py): Default Books: betmgm,draftkings,fanduel,williamhill_us (1-region quota cost) Outputs:       Prop Master/hybrid_prop_master.csv (BetMGM + Best Sharp 2-Way Book odds)
+- [ingestion/generate_season_prop_master.py](ingestion/generate_season_prop_master.py): Outputs: player_prop_master.csv
+- [ingestion/update_daily_context.py](ingestion/update_daily_context.py): Fetches official NBA injury statuses (via ESPN/NBA feeds) and official NBA referee assignments so Logs/Injury_report.csv and Logs/Referee_Tracker_V2.csv stay current.
+- [process/audit_league_forensics.py](process/audit_league_forensics.py): Outputs: Logs/League_Advanced_Stats.csv  (30 teams, Advanced ratings + TEAM_ABBREVIATION) Logs/Forensic_Game_Logs.csv     (All 2026-27 Regular Season player-game rows)
+- [process/prepare_quantum_intel.py](process/prepare_quantum_intel.py): Inputs: Logs/REGULAR_SEASON_MASTER_TELEMETRY.csv Logs/Forensic_Game_Logs.csv Output: Logs/QUANTUM_STABILIZED_INTEL.csv
+- [process/train_prop_models.py](process/train_prop_models.py): Inputs: Logs/Forensic_Game_Logs.csv Logs/QUANTUM_STABILIZED_INTEL.csv Logs/League_Advanced_Stats.csv Outputs: Models/omega_actual_{pts,ast,reb,fg3m}_brain.json Models/model_feature_manifest.json
+- [run_pipeline.py](run_pipeline.py): Usage: python run_pipeline.py                                  # Today's full slate python run_pipeline.py --skip-nba --date 2026-12-10     # Tomorrow's odds + EV only python run_pipeline.py --retrain                        # Full run + retrain quantile models
+
+## Key Data & Model Artifacts
+- `Prop Master/hybrid_prop_master.csv`: Active multi-book two-way player prop board (`betmgm` + sharpest secondary book).
+- `Logs/QUANTUM_STABILIZED_INTEL.csv`: Player-level rolling L5/L10 form, kinetic/whistle metrics, and situational PBP features.
+- `Logs/Forensic_Game_Logs.csv`: Full-league 2026-27 player game logs used for leak-free model training and post-slate grading.
+- `Models/model_feature_manifest.json` & `Models/omega_actual_*_brain.json`: 32-feature contract and trained `reg:quantileerror` XGBoost boosters.
+- `Logs/Simulations/APEX_SLATE_<DATE>.csv` & `GRADED_SLATE_<DATE>.csv`: Daily EV simulation board and post-game calibration/CLV audit sheets.
