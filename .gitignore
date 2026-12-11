@@ -54,3 +54,9 @@ PROJECT_INTELLIGENCE_REPORT*.md
 
 # --- Time-Series Market Odds & Simulation History (Local Only) ---
 Logs/History/
+
+# Local context packs & raw PBP staging
+llms.txt
+llm.txt
+tree.txt
+Logs/ALL_PLAYS_RAW_STAGING.json.gz
