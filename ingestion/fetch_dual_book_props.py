@@ -25,7 +25,18 @@ INTEL_FILE = BASE_DIR / "Logs" / "QUANTUM_STABILIZED_INTEL.csv"
 BASE_URL = "https://api.the-odds-api.com/v4"
 SPORT_KEY = "basketball_nba"
 DEFAULT_MARKETS = ["player_points", "player_rebounds", "player_assists", "player_threes"]
-DEFAULT_BOOKS = ["betmgm", "draftkings", "fanduel", "williamhill_us"]
+DEFAULT_BOOKS = [
+    "betmgm", "draftkings", "fanduel", "betrivers", "espnbet",
+    "bovada", "betonlineag", "pinnacle", "novig", "prophetx",
+]
+PLAYABLE_SECONDARY_BOOKS = {
+    "draftkings", "fanduel", "betrivers", "espnbet",
+    "williamhill_us", "fanatics", "hardrockbet", "ballybet",
+}
+SHARP_CONSENSUS_WEIGHTS = {
+    "pinnacle": 1.6, "novig": 1.6, "prophetx": 1.6,
+    "lowvig": 1.5, "betonlineag": 1.3,
+}
 NY_TZ = ZoneInfo("America/New_York")
 
 
@@ -377,32 +388,42 @@ def generate_dual_book_slate(
 
     if merged_props:
         final_rows = []
-        secondary_priority = [b for b in bookmakers if b != "betmgm"]
+        playable_secondary = [b for b in bookmakers if b in PLAYABLE_SECONDARY_BOOKS]
+        fallback_secondary = [b for b in bookmakers if b != "betmgm" and b not in PLAYABLE_SECONDARY_BOOKS]
 
         for rec in merged_props.values():
             offers = rec.pop("_offers")
             mgm = offers.get("betmgm", {})
 
+            # Strictly restrict Book2 to playable US retail sportsbooks; sharp/exchange feeds stay consensus-only
             best_b2_key = ""
             best_b2 = {}
-            for b_key in secondary_priority:
+            for b_key in playable_secondary:
                 if b_key in offers:
                     cand = offers[b_key]
                     if not best_b2_key or _score_secondary_offer(cand) > _score_secondary_offer(best_b2):
                         best_b2_key, best_b2 = b_key, cand
 
-            # Multi-book consensus no-vig prior at modal 2-way milestone
-            pt_probs: dict[float, list[float]] = {}
-            for off in offers.values():
+            # Inverse-vig + sharp-weighted multi-book consensus no-vig prior at modal 2-way milestone
+            pt_weighted: dict[float, list[tuple[float, float]]] = {}
+            for b_key, off in offers.items():
                 p_novig = _power_novig_over(off.get("over", ""), off.get("under", ""))
                 if p_novig is not None and off.get("point", "") != "":
-                    pt_probs.setdefault(float(off["point"]), []).append(p_novig)
+                    po = _imp_prob(off.get("over", "")) or 0.5
+                    pu = _imp_prob(off.get("under", "")) or 0.5
+                    overround = max(0.015, (po + pu) - 1.0)
+                    w = (1.0 / overround) * SHARP_CONSENSUS_WEIGHTS.get(b_key, 1.0)
+                    pt_weighted.setdefault(float(off["point"]), []).append((p_novig, w))
             cons_pt, cons_novig, cons_books = "", "", 0
-            if pt_probs:
-                best_pt, probs_list = max(pt_probs.items(), key=lambda kv: (len(kv[1]), -abs(kv[0])))
+            if pt_weighted:
+                best_pt, pw_list = max(
+                    pt_weighted.items(),
+                    key=lambda kv: (len(kv[1]), sum(w for _, w in kv[1]), -abs(kv[0])),
+                )
+                w_sum = sum(w for _, w in pw_list)
                 cons_pt = best_pt
-                cons_novig = round(sum(probs_list) / len(probs_list), 5)
-                cons_books = len(probs_list)
+                cons_novig = round(sum(p * w for p, w in pw_list) / w_sum, 5)
+                cons_books = len(pw_list)
 
             rec["Book1_Key"] = "betmgm"
             rec["BetMGM_Milestone"] = mgm.get("point", "")
@@ -444,7 +465,7 @@ if __name__ == "__main__":
         "--books",
         type=str,
         default=",".join(DEFAULT_BOOKS),
-        help="Comma-separated bookmaker keys (up to 10 costs 1 region; default: betmgm,draftkings,fanduel,williamhill_us).",
+        help="Comma-separated bookmaker keys (up to 10 costs 1 region; default: 5 playable US books + 5 sharp/exchange refs).",
     )
     parser.add_argument(
         "--markets",

@@ -231,6 +231,7 @@ class UnifiedApexEngine:
         self.team_lookup = build_team_name_lookup()
         self.intel_db: dict[str, dict] = {}
         self.team_stats: dict[str, dict] = {}
+        self.team_off_rating: dict[str, float] = {}
         self.scratched_keys: set[str] = set()
         self.team_vacated_usg: dict[str, float] = {}
         self.penalties: dict[str, float] = {}
@@ -265,6 +266,7 @@ class UnifiedApexEngine:
                         "OPP_PACE": float(row.get("PACE", 99.0)),
                         "OPP_REB_PCT": float(row.get("REB_PCT", 0.50)),
                     }
+                    self.team_off_rating[abbr] = float(row.get("OFF_RATING", 113.0))
                 print(f"[+] Loaded {len(self.team_stats)} team defensive/pace profiles.")
 
         if INJURY_PATH.exists():
@@ -562,6 +564,25 @@ class UnifiedApexEngine:
                 mean_val *= 0.97
                 triggers.append(f"F24_BLOWOUT({abs(float(spread_raw)):.1f})")
 
+            # Residual Game-Total Anchor (damped surprise vs team-rating implied total; neutral on REB)
+            total_raw = pd.to_numeric(row.get("Game_Total"), errors="coerce")
+            if pd.notna(total_raw) and 170.0 <= float(total_raw) <= 275.0 and market in ("PTS", "AST", "FG3M"):
+                tm_off = self.team_off_rating.get(player_team, 113.0)
+                tm_def = self.team_stats.get(player_team, {}).get("OPP_DEF_RATING", 113.0)
+                tm_pace = self.team_stats.get(player_team, {}).get("OPP_PACE", 99.0)
+                opp_off = self.team_off_rating.get(opp_abbr, 113.0)
+                opp_def = self.team_stats.get(opp_abbr, {}).get("OPP_DEF_RATING", 113.0)
+                opp_pace = self.team_stats.get(opp_abbr, {}).get("OPP_PACE", 99.0)
+                exp_pace = 0.5 * (tm_pace + opp_pace)
+                exp_total = (0.5 * (tm_off + opp_def) + 0.5 * (opp_off + tm_def)) * (exp_pace / 100.0)
+                if exp_total > 150.0:
+                    total_surprise = (float(total_raw) / exp_total) - 1.0
+                    if abs(total_surprise) >= 0.025:
+                        elast = {"PTS": 0.50, "AST": 0.45, "FG3M": 0.40}[market]
+                        tot_mult = max(0.93, min(1.07, 1.0 + elast * total_surprise))
+                        mean_val *= tot_mult
+                        triggers.append(f"TOT({tot_mult:.3f}x)")
+
             garbage_share = _safe_float(profile.get("GARBAGE_SHOT_SHARE"), 0.0)
             if market in ("PTS", "FG3M") and garbage_share > 0.25:
                 mean_val *= 0.95
@@ -619,7 +640,7 @@ class UnifiedApexEngine:
                 base_w = MARKET_MODEL_WEIGHTS.get(market, 0.18)
                 model_weight = base_w if is_two_way else round(base_w * 0.70, 3)
                 cal_over = log_odds_pool(raw_over, prior_over, weight_model=model_weight)
-                prob_over = round(max(5.50, min(94.50, cal_over * 100.0)), 2)
+                prob_over = round(max(0.50, min(99.50, cal_over * 100.0)), 2)
                 prob_under = round(100.0 - prob_over, 2)
 
                 over_american = int(float(over_odds_raw))
@@ -667,15 +688,38 @@ class UnifiedApexEngine:
             gtd_ok = self.allow_gtd or (p_key not in self.gtd_status)
             min_l10 = _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 0.0))
             role_ok = (min_l10 >= 18.0) if market == "REB" else (usg_pct >= self.min_usage)
-            is_actionable = (
+            base_gate = (
                 gtd_ok
                 and role_ok
                 and gp_prior >= 5.0
                 and 42.0 <= best_offer["Model_Prob_%"] <= 72.0
-                and req_edge <= best_offer["EV_Edge"] <= self.max_ev
+                and best_offer["EV_Edge"] <= self.max_ev
+            )
+            is_buy = (
+                base_gate
+                and best_offer["EV_Edge"] >= req_edge
                 and best_offer["EV_Return"] >= 0.020
             )
-            action = f"BUY {best_offer['Side']}" if is_actionable else "PASS"
+            is_lean = (
+                not is_buy
+                and base_gate
+                and best_offer["EV_Edge"] >= max(0.035, req_edge)
+                and 0.010 <= best_offer["EV_Return"] < 0.020
+            )
+            action = (
+                f"BUY {best_offer['Side']}"
+                if is_buy
+                else (f"LEAN {best_offer['Side']}" if is_lean else "PASS")
+            )
+            kelly_stake = (
+                calc_fractional_kelly(best_offer["Model_Prob_%"] / 100.0, best_offer["Odds"], fraction=0.25, cap=0.02)
+                if is_buy
+                else (
+                    calc_fractional_kelly(best_offer["Model_Prob_%"] / 100.0, best_offer["Odds"], fraction=0.10, cap=0.01)
+                    if is_lean
+                    else 0.0
+                )
+            )
 
             sim_records.append(
                 {
@@ -696,7 +740,7 @@ class UnifiedApexEngine:
                     "NoVig_Prob_%": best_offer["NoVig_Prob_%"],
                     "EV_Edge": best_offer["EV_Edge"],
                     "EV_Return": best_offer["EV_Return"],
-                    "Kelly_025x": calc_fractional_kelly(best_offer["Model_Prob_%"] / 100.0, best_offer["Odds"]) if action.startswith("BUY") else 0.0,
+                    "Kelly_025x": kelly_stake,
                     "USG_PCT": round(usg_pct, 3),
                     "Triggers": "|".join(triggers) if triggers else "BASE",
                     "Action": action,
@@ -741,13 +785,17 @@ class UnifiedApexEngine:
 
         print(f"\n[+] Full Calibrated Slate ({len(df_all)} lines) -> {slate_out}")
         print(f"[+] High-EV Parlay Picks ({len(df_parlay)} lines) -> {parlay_out}")
+        cols = [
+            "Matchup", "Player", "Market", "Side", "Book",
+            "Milestone", "Odds", "Expected_Target", "Model_Prob_%", "NoVig_Prob_%", "EV_Edge", "EV_Return", "Kelly_025x", "Triggers"
+        ]
         if not df_parlay.empty:
-            print("\n--- TOP CALIBRATED NO-VIG EV SELECTIONS ---")
-            cols = [
-                "Matchup", "Player", "Market", "Side", "Book",
-                "Milestone", "Odds", "Expected_Target", "Model_Prob_%", "NoVig_Prob_%", "EV_Edge", "EV_Return", "Triggers"
-            ]
+            print("\n--- TOP CALIBRATED NO-VIG EV SELECTIONS (BUY | 0.25x KELLY) ---")
             print(df_parlay[cols].head(15).to_string(index=False))
+        df_lean = df_all[df_all["Action"].str.startswith("LEAN", na=False)].copy()
+        if not df_lean.empty:
+            print("\n--- TOP LEAN STRAIGHT PLAYS (0.10x KELLY | EXCLUDED FROM PARLAYS) ---")
+            print(df_lean[cols].head(10).to_string(index=False))
         print("=" * 80)
 
 

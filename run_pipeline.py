@@ -28,30 +28,35 @@ def main() -> None:
     parser.add_argument("--date", type=str, default="", help="Target slate date (YYYY-MM-DD in America/New_York).")
     parser.add_argument("--side", choices=["over", "both"], default="both", help="Evaluate both sides or Overs only.")
     parser.add_argument("--min-ev", type=float, default=0.025, help="Minimum no-vig EV edge threshold.")
+    parser.add_argument("--books", type=str, default="", help="Optional comma-separated bookmaker keys override (up to 10 = 1 region).")
+    parser.add_argument("--close-only", action="store_true", help="Capture and archive closing odds only (preserves morning APEX_SLATE for CLV).")
     args = parser.parse_args()
 
-    if not args.skip_nba:
+    if not args.skip_nba and not args.close_only:
         run_step("1/5 Player Season & Tracking Stats", [PY, "ingestion/extract_player_stats.py"])
         run_step("2/5 Game Logs & Team Advanced Ratings", [PY, "process/audit_league_forensics.py"])
         run_step("2.5/5 Play-by-Play Situational Harvester", [PY, "ingestion/extract_play_by_play.py", "--days-back", "5"])
         run_step("3/5 Rolling Feature Refinery", [PY, "process/prepare_quantum_intel.py"])
 
-    if args.retrain:
+    if args.retrain and not args.close_only:
         run_step("3.5/5 Quantile XGBoost Retraining", [PY, "process/train_prop_models.py"])
 
     odds_cmd = [
         PY,
         "ingestion/fetch_dual_book_props.py",
-        "--books",
-        "betmgm,draftkings,fanduel,williamhill_us",
         "--markets",
         "player_points,player_rebounds,player_assists,player_threes",
     ]
+    if args.books:
+        odds_cmd.extend(["--books", args.books])
     if args.date:
         odds_cmd.extend(["--date", args.date])
 
     run_step("4/5 Dual-Book Two-Way Props Ingress", odds_cmd)
     run_step("4.2/5 Archive Market Odds Snapshot", [PY, "ingestion/archive_market_snapshot.py", "--mode", "props"])
+    if args.close_only:
+        print("\n[+] Closing-line snapshot archived cleanly (APEX_SLATE preserved for CLV).")
+        return
     ctx_cmd = [PY, "ingestion/update_daily_context.py"]
     if args.date:
         ctx_cmd.extend(["--date", args.date])

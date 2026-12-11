@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import requests
 from scipy.optimize import brentq
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -52,6 +53,58 @@ def power_novig_over(over_odds, under_odds) -> float | None:
         return po / (po + pu)
 
 
+
+def fetch_espn_day_boxscores(slate_date: str) -> pd.DataFrame:
+    """Fallback box-score fetcher for Cup Final / Play-In games excluded from NBA Regular Season logs."""
+    date_compact = slate_date.replace("-", "")
+    sb_url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+    sum_url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
+    rows = []
+    try:
+        sb = requests.get(sb_url, params={"dates": date_compact}, timeout=15)
+        if sb.status_code != 200:
+            return pd.DataFrame()
+        events = [
+            ev.get("id")
+            for ev in sb.json().get("events", [])
+            if ev.get("status", {}).get("type", {}).get("state") == "post" and ev.get("id")
+        ]
+        for eid in events:
+            resp = requests.get(sum_url, params={"event": eid}, timeout=15)
+            if resp.status_code != 200:
+                continue
+            for team_blk in resp.json().get("boxscore", {}).get("players", []):
+                for grp in team_blk.get("statistics", []):
+                    labels = [str(l).upper() for l in grp.get("labels", [])]
+                    idx = {lbl: i for i, lbl in enumerate(labels)}
+                    for ath in grp.get("athletes", []):
+                        name = ath.get("athlete", {}).get("displayName", "")
+                        stats = ath.get("stats", [])
+                        if not name or not stats or ath.get("didNotPlay"):
+                            continue
+                        def _val(key: str, split_dash: bool = False) -> float:
+                            i = idx.get(key)
+                            if i is None or i >= len(stats):
+                                return 0.0
+                            raw = str(stats[i]).strip()
+                            if split_dash and "-" in raw:
+                                raw = raw.split("-", 1)[0]
+                            try:
+                                return float(raw)
+                            except ValueError:
+                                return 0.0
+                        rows.append({
+                            "PLAYER_NAME": name,
+                            "MIN": _val("MIN"),
+                            "PTS": _val("PTS"),
+                            "REB": _val("REB"),
+                            "AST": _val("AST"),
+                            "FG3M": _val("3PT", split_dash=True),
+                        })
+    except Exception as exc:
+        print(f"[!] ESPN box-score fallback warning: {exc}")
+    return pd.DataFrame(rows)
+
 def grade_date(slate_date: str) -> None:
     slate_path = SIM_DIR / f"APEX_SLATE_{slate_date}.csv"
     if not slate_path.exists():
@@ -65,8 +118,12 @@ def grade_date(slate_date: str) -> None:
     logs = pd.read_csv(LOGS_PATH, encoding="utf-8-sig", low_memory=False)
     day_logs = logs[logs["GAME_DATE"].astype(str).str.strip() == slate_date].copy()
     if day_logs.empty:
-        print(f"[!] No box scores found in Forensic_Game_Logs.csv for {slate_date}. Run audit_league_forensics.py first.")
-        return
+        print(f"[*] No regular-season logs for {slate_date} in Forensic_Game_Logs.csv; querying ESPN box-score fallback...")
+        day_logs = fetch_espn_day_boxscores(slate_date)
+        if day_logs.empty:
+            print(f"[!] No completed box scores found for {slate_date} (Regular Season or ESPN). Run after final buzzer.")
+            return
+        print(f"[+] Loaded {len(day_logs)} player box-score rows from ESPN for {slate_date}.")
 
     day_logs["P_KEY"] = day_logs["PLAYER_NAME"].apply(sanitize_name)
     slate["P_KEY"] = slate["Player"].apply(sanitize_name)
@@ -238,6 +295,17 @@ def grade_date(slate_date: str) -> None:
             cal_tbl["pnl_1u"] = cal_tbl["pnl_1u"].round(2)
             print("\n  --- BUY Calibration Reliability ---")
             print(cal_tbl.to_string())
+    leans = merged[merged["Action"].str.startswith("LEAN", na=False)]
+    if not leans.empty:
+        l_dec = leans[leans["Won"].notna()]
+        l_mb = float(leans["Brier"].mean())
+        l_kb = float(leans["Market_Brier"].mean())
+        l_bss = (1.0 - (l_mb / l_kb)) if l_kb > 0 else float("nan")
+        print(
+            f"  LEAN Picks:    {int(l_dec['Won'].sum())}/{len(l_dec)} ({l_dec['Won'].mean():.1%}) | "
+            f"LEAN Brier: {l_mb:.4f} (Mkt: {l_kb:.4f}, BSS: {l_bss:+.4f}) | "
+            f"Flat 1u PnL: {leans['PnL_1u'].sum():+.2f}u (ROI: {leans['PnL_1u'].mean():.1%})"
+        )
     print(f"[+] Saved detailed grade sheet -> {out_path}")
     print("=" * 78)
 
