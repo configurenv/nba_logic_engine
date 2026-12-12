@@ -1,5 +1,5 @@
 {
-  "trained_at": "2026-12-11 13:54:01",
+  "trained_at": "2026-12-12 00:03:37",
   "model_type": "xgb_quantile_v3_1",
   "quantiles": [
     0.1,
@@ -44,32 +44,32 @@
   ],
   "validation_metrics": {
     "PTS": {
-      "best_rounds": 134,
-      "val_mae_q50": 4.457,
-      "val_interval_coverage": 0.758,
-      "dispersion_scale": 1.04,
-      "val_calibrated_coverage": 0.804
+      "best_rounds": 141,
+      "val_mae_q50": 4.467,
+      "val_interval_coverage": 0.77,
+      "dispersion_scale": 1.03,
+      "val_calibrated_coverage": 0.802
     },
     "AST": {
-      "best_rounds": 214,
+      "best_rounds": 152,
       "val_mae_q50": 1.276,
-      "val_interval_coverage": 0.762,
-      "dispersion_scale": 1.01,
-      "val_calibrated_coverage": 0.804
+      "val_interval_coverage": 0.787,
+      "dispersion_scale": 1.005,
+      "val_calibrated_coverage": 0.823
     },
     "REB": {
-      "best_rounds": 171,
-      "val_mae_q50": 1.848,
-      "val_interval_coverage": 0.754,
-      "dispersion_scale": 1.04,
-      "val_calibrated_coverage": 0.801
+      "best_rounds": 146,
+      "val_mae_q50": 1.849,
+      "val_interval_coverage": 0.769,
+      "dispersion_scale": 1.035,
+      "val_calibrated_coverage": 0.803
     },
     "FG3M": {
-      "best_rounds": 153,
-      "val_mae_q50": 0.852,
-      "val_interval_coverage": 0.825,
+      "best_rounds": 158,
+      "val_mae_q50": 0.853,
+      "val_interval_coverage": 0.822,
       "dispersion_scale": 1.0,
-      "val_calibrated_coverage": 0.825
+      "val_calibrated_coverage": 0.822
     }
   }
 }
