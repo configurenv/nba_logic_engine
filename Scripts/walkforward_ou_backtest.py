@@ -30,7 +30,10 @@ from process.train_prop_models import (
     normalize_name,
 )
 from Scripts.run_daily_apex_ev import (
+    MANIFEST_INTERCEPT_CAP,
+    MANIFEST_INTERCEPT_SHRINK,
     MARKET_MODEL_WEIGHTS,
+    MARKET_RESIDUAL_TEMP,
     MAX_SHOCK_LOGIT_DIV,
     american_to_decimal,
     apply_logit_calibration,
@@ -110,21 +113,16 @@ def _fit_v36_fold(prior_df: pd.DataFrame, eval_df: pd.DataFrame):
             axis=1,
         )
         q_mid = len(QUANTILES) // 2
-        zero_lo_frac = float(np.mean(cal_preds[:, 0] <= 1e-6))
         cov_80 = float(np.mean((y_cal.values >= cal_preds[:, 0]) & (y_cal.values <= cal_preds[:, -1])))
-        cov_hi = float(np.mean(y_cal.values <= cal_preds[:, -1]))
         target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
-        target_hi = min(0.97, 0.90 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
         disp_scale = 1.0
-        if (cov_80 < target_cov) or (zero_lo_frac > 0.25 and cov_hi < target_hi):
+        if cov_80 < target_cov:
             q_med = cal_preds[:, q_mid]
             for s in np.linspace(1.00, 1.40, 81):
                 q_lo = np.maximum(0.0, q_med + s * (cal_preds[:, 0] - q_med))
                 q_hi = np.maximum(0.0, q_med + s * (cal_preds[:, -1] - q_med))
                 disp_scale = float(s)
-                ok_both = float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi))) >= target_cov
-                ok_hi = (zero_lo_frac <= 0.25) or (float(np.mean(y_cal.values <= q_hi)) >= target_hi)
-                if ok_both and ok_hi:
+                if float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi))) >= target_cov:
                     break
 
         cal_a, cal_b, *_ = fit_platt_calibration(cal, cal_preds, market, disp_scale)
@@ -318,7 +316,9 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                 if not two_way or fo is None or fu is None or vo is None or vu is None:
                     continue
                 raw_o = interp_quantile_over_prob(ms, QUANTILES, q_vec, scale_mult=1.0)
-                raw_cal_o = apply_logit_calibration(raw_o, cal_a, cal_b)
+                eff_a = max(-MANIFEST_INTERCEPT_CAP, min(MANIFEST_INTERCEPT_CAP, cal_a * MANIFEST_INTERCEPT_SHRINK))
+                eff_b = max(0.55, min(1.00, cal_b * MARKET_RESIDUAL_TEMP.get(mkt, 0.85)))
+                raw_cal_o = apply_logit_calibration(raw_o, eff_a, eff_b)
                 c_ms = pd.to_numeric(hrow.get("Consensus_Milestone"), errors="coerce")
                 c_p = pd.to_numeric(hrow.get("Consensus_NoVig_Over"), errors="coerce")
                 if pd.notna(c_ms) and pd.notna(c_p) and 0.01 <= float(c_p) <= 0.99:
@@ -338,11 +338,37 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                 logit_div = abs(math.log(p_rc_c / (1.0 - p_rc_c)) - math.log(p_pr_c / (1.0 - p_pr_c)))
                 w_eff = round(MARKET_MODEL_WEIGHTS.get(mkt, 0.16) * (1.12 if cons_n < 4 else 1.00), 4)
                 cal_o = log_odds_pool(raw_cal_o, prior_o, weight_model=w_eff)
+                min_l5 = float(prow["MIN_L5"])
+                min_l10 = float(prow["MIN_L10"])
+                usg = float(prow["USG_PCT_STABLE"])
+                gp_p = float(prow["GP_PRIOR"])
+                b2b_pen = 0.010 if float(prow["IS_B2B"]) >= 0.5 else 0.0
+                fg3a_l10_p = float(prow.get("FG3A_L10", 0.0))
+                role_ok = (max(min_l5, min_l10) >= 16.0) and (
+                    (min_l10 >= 18.0) if mkt == "REB"
+                    else ((min_l10 >= 18.0 and fg3a_l10_p >= 2.5) if mkt == "FG3M" else (usg >= 0.15))
+                )
                 for side_lbl, p_mod, p_nv, am_raw in [("OVER", cal_o, fo, o_raw), ("UNDER", 1.0 - cal_o, fu, u_raw)]:
                     am = int(float(am_raw))
                     raw_side_p = raw_cal_o if side_lbl == "OVER" else (1.0 - raw_cal_o)
                     prior_side_p = prior_o if side_lbl == "OVER" else (1.0 - prior_o)
                     perf_z = float(norm.ppf(max(0.01, min(0.99, raw_side_p))))
+                    ev_edge = p_mod - p_nv
+                    ev_ret = p_mod * american_to_decimal(am) - 1.0
+                    req_edge = (0.025 if side_lbl == "OVER" else 0.030) + b2b_pen
+                    shock_z = (ms - mean_val) / max(1.0, std_val)
+                    shock_ratio = ms / max(0.5, mean_val)
+                    shock_ok = (logit_div <= MAX_SHOCK_LOGIT_DIV) and not (
+                        side_lbl == "UNDER" and ((shock_ratio >= 1.15 and shock_z >= 0.85) or (min_l10 < 20.0 and shock_z > 1.25))
+                    )
+                    ast_under_ok = not (mkt == "AST" and side_lbl == "UNDER")
+                    o_buy = (
+                        (raw_side_p >= 0.52) and (perf_z >= 0.10)
+                        and ((side_lbl != "UNDER") or (min(prior_side_p, p_nv) >= 0.500))
+                        and ast_under_ok
+                        and role_ok and shock_ok and gp_p >= 5.0
+                        and 0.48 <= p_mod <= 0.68 and req_edge <= ev_edge <= 0.10 and ev_ret >= 0.020
+                    )
                     offer = {
                         "Side": side_lbl,
                         "Book": bname,
@@ -354,42 +380,15 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                         "Prior_Prob": prior_side_p,
                         "NoVig_Prob": p_nv,
                         "Logit_Div": logit_div,
-                        "EV_Edge": p_mod - p_nv,
-                        "EV_Return": p_mod * american_to_decimal(am) - 1.0,
+                        "EV_Edge": ev_edge,
+                        "EV_Return": ev_ret,
+                        "_is_buy": int(o_buy),
                     }
-                    if best is None or offer["EV_Return"] > best["EV_Return"]:
+                    if best is None or (offer["_is_buy"], offer["EV_Return"]) > (best["_is_buy"], best["EV_Return"]):
                         best = offer
             if best is None:
                 continue
-
-            min_l5 = float(prow["MIN_L5"])
-            min_l10 = float(prow["MIN_L10"])
-            usg = float(prow["USG_PCT_STABLE"])
-            gp_p = float(prow["GP_PRIOR"])
-            b2b_pen = 0.010 if float(prow["IS_B2B"]) >= 0.5 else 0.0
-            req_edge = (0.025 if best["Side"] == "OVER" else 0.030) + b2b_pen
-            role_ok = (max(min_l5, min_l10) >= 16.0) and ((min_l10 >= 18.0) if mkt == "REB" else (usg >= 0.15))
-            shock_z = (best["Milestone"] - mean_val) / max(1.0, std_val)
-            shock_ratio = best["Milestone"] / max(0.5, mean_val)
-            shock_ok = (
-                best.get("Logit_Div", 0.0) <= MAX_SHOCK_LOGIT_DIV
-                and not (
-                    best["Side"] == "UNDER"
-                    and ((shock_ratio >= 1.15 and shock_z >= 0.85) or (min_l10 < 20.0 and shock_z > 1.25))
-                )
-            )
-            perf_aligned = (best["Raw_Prob"] >= 0.52) and (best["Perf_Z"] >= 0.10)
-            under_mkt_aligned = (best["Side"] != "UNDER") or (min(best["Prior_Prob"], best["NoVig_Prob"]) >= 0.500)
-            is_buy = (
-                perf_aligned
-                and under_mkt_aligned
-                and role_ok
-                and shock_ok
-                and gp_p >= 5.0
-                and 0.42 <= best["Model_Prob"] <= 0.68
-                and req_edge <= best["EV_Edge"] <= 0.10
-                and best["EV_Return"] >= 0.020
-            )
+            is_buy = bool(best["_is_buy"])
             actual = float(prow[mkt])
             if abs(actual - best["Milestone"]) < 1e-9:
                 continue

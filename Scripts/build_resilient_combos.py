@@ -148,31 +148,61 @@ def main() -> None:
     parser.add_argument("--date", required=True, help="Slate date YYYY-MM-DD")
     parser.add_argument("--haircut", type=float, default=0.02, help="Per-leg calibration haircut (default: 0.02)")
     parser.add_argument("--include-watchlist", action="store_true", help="Include market-aligned Watchlist players alongside BUY picks")
-    parser.add_argument("--same-book", action="store_true", help="Restrict combinations to legs on the exact same sportsbook")
+    parser.add_argument("--same-book", action="store_true", help="Restrict combinations to legs on the exact same sportsbook (uses BOOK_OFFERS)")
+    parser.add_argument("--book", type=str, default="", help="Optional single sportsbook filter (e.g., williamhill_us, betmgm, fanduel)")
+    parser.add_argument("--max-legs", type=int, default=4, help="Maximum parlay leg count to evaluate (default: 4)")
     args = parser.parse_args()
 
     slate_path = SIM_DIR / f"APEX_SLATE_{args.date}.csv"
+    offers_path = SIM_DIR / f"BOOK_OFFERS_{args.date}.csv"
     if not slate_path.exists():
         print(f"[!] Missing {slate_path}")
         return
 
     slate = pd.read_csv(slate_path, encoding="utf-8-sig")
-    is_buy = slate["Action"].astype(str).str.startswith("BUY")
-    if args.include_watchlist:
-        prior_col = slate["Prior_Prob_%"] if "Prior_Prob_%" in slate.columns else slate["NoVig_Prob_%"]
-        under_ok = (slate["Side"].str.upper() != "UNDER") | (np.minimum(prior_col.fillna(0.0), slate["NoVig_Prob_%"]) >= 50.0)
-        is_watch = (
-            (~is_buy)
-            & under_ok
-            & (pd.to_numeric(slate.get("MIN_HAT", slate.get("MIN_L10", 0)), errors="coerce").fillna(0) >= 20.0)
-            & (slate["Model_Prob_%"].between(48.0, 68.0))
-            & (~slate["Triggers"].astype(str).str.contains("MKT_SHOCK_TRAP|GTD", regex=True))
-            & (slate.get("Raw_Model_Prob_%", slate["Model_Prob_%"]) >= 60.0)
-            & (slate["EV_Return"] >= -0.005)
-        )
-        cands = slate[is_buy | is_watch].copy()
+    use_same_book = bool(args.same_book or args.book)
+
+    if use_same_book and offers_path.exists():
+        cands = pd.read_csv(offers_path, encoding="utf-8-sig")
+        if "Model_Weight" not in cands.columns and "Model_Weight" in slate.columns:
+            mw_map = slate[["Player", "Market", "Model_Weight"]].drop_duplicates(subset=["Player", "Market"])
+            cands = cands.merge(mw_map, on=["Player", "Market"], how="left")
+        if args.include_watchlist:
+            is_buy_s = slate["Action"].astype(str).str.startswith("BUY")
+            prior_col = slate["Prior_Prob_%"] if "Prior_Prob_%" in slate.columns else slate["NoVig_Prob_%"]
+            under_ok = (slate["Side"].str.upper() != "UNDER") | (np.minimum(prior_col.fillna(0.0), slate["NoVig_Prob_%"]) >= 50.0)
+            is_watch = (
+                (~is_buy_s)
+                & under_ok
+                & (pd.to_numeric(slate.get("MIN_HAT", slate.get("MIN_L10", 0)), errors="coerce").fillna(0) >= 20.0)
+                & (slate["Model_Prob_%"].between(48.0, 68.0))
+                & (~slate["Triggers"].astype(str).str.contains("MKT_SHOCK_TRAP|GTD", regex=True))
+                & (slate.get("Raw_Model_Prob_%", slate["Model_Prob_%"]) >= 60.0)
+                & (slate["EV_Return"] >= -0.005)
+            )
+            watch_df = slate[is_watch].copy()
+            if not watch_df.empty:
+                cands = pd.concat([cands, watch_df], ignore_index=True)
     else:
-        cands = slate[is_buy].copy()
+        is_buy = slate["Action"].astype(str).str.startswith("BUY")
+        if args.include_watchlist:
+            prior_col = slate["Prior_Prob_%"] if "Prior_Prob_%" in slate.columns else slate["NoVig_Prob_%"]
+            under_ok = (slate["Side"].str.upper() != "UNDER") | (np.minimum(prior_col.fillna(0.0), slate["NoVig_Prob_%"]) >= 50.0)
+            is_watch = (
+                (~is_buy)
+                & under_ok
+                & (pd.to_numeric(slate.get("MIN_HAT", slate.get("MIN_L10", 0)), errors="coerce").fillna(0) >= 20.0)
+                & (slate["Model_Prob_%"].between(48.0, 68.0))
+                & (~slate["Triggers"].astype(str).str.contains("MKT_SHOCK_TRAP|GTD", regex=True))
+                & (slate.get("Raw_Model_Prob_%", slate["Model_Prob_%"]) >= 60.0)
+                & (slate["EV_Return"] >= -0.005)
+            )
+            cands = slate[is_buy | is_watch].copy()
+        else:
+            cands = slate[is_buy].copy()
+
+    if args.book:
+        cands = cands[cands["Book"].astype(str).str.lower() == args.book.strip().lower()].copy()
 
     cands = cands[~((cands["Market"].str.upper() == "AST") & (cands["Side"].str.upper() == "UNDER"))].copy()
     if cands.empty:
@@ -193,45 +223,51 @@ def main() -> None:
     sdf = sdf.sort_values(by=["_is_buy", "Min_P%", "EV_Ret%"], ascending=[False, False, False])
 
     print("=" * 116)
-    print(f"1. SLATE-WIDE 6-SCENARIO RESILIENCE AUDIT ({args.date} | {len(sdf)} players | Sharp Consensus Prior)")
+    print(f"1. SLATE-WIDE 6-SCENARIO RESILIENCE AUDIT ({args.date} | {len(sdf)} offers | Sharp Consensus Prior)")
     print("=" * 116)
     pcols = ["Action", "Grade", "Player", "Market", "Side", "Book", "Line", "Odds", "Base_P%", "Min_P%", "Spread", "Worst_Regime", "EV_Ret%"]
     print(sdf[pcols].to_string(index=False))
 
-    # Build cross-game 2-leg and 3-leg combinations (BUY legs always take priority over PASS watchlist per matchup)
-    pool = (
-        sdf[sdf["Grade"].isin(["A+", "A", "B"])]
-        .sort_values(by=["_is_buy", "EV_Ret%", "Min_P%"], ascending=[False, False, False])
-        .drop_duplicates(subset=["Matchup"], keep="first")
-        .reset_index(drop=True)
+    grade_ok = sdf[sdf["Grade"].isin(["A+", "A", "B"])].copy()
+    book_pools = (
+        [
+            g.sort_values(by=["_is_buy", "EV_Ret%", "Min_P%"], ascending=[False, False, False])
+            .drop_duplicates(subset=["Matchup"], keep="first")
+            .reset_index(drop=True)
+            for _, g in grade_ok.groupby("Book", sort=True)
+        ]
+        if use_same_book
+        else [
+            grade_ok.sort_values(by=["_is_buy", "EV_Ret%", "Min_P%"], ascending=[False, False, False])
+            .drop_duplicates(subset=["Matchup"], keep="first")
+            .reset_index(drop=True)
+        ]
     )
 
     combo_rows = []
-    for n_legs in (2, 3):
-        if len(pool) < n_legs:
-            continue
-        for idxs in combinations(range(len(pool)), n_legs):
-            sub = pool.iloc[list(idxs)]
-            if args.same_book and sub["Book"].nunique() > 1:
-                continue
-            p_base = float(np.prod(sub["Base_P%"].values / 100.0))
-            p_worst = float(np.prod(sub["Min_P%"].values / 100.0))
-            p_hc = float(np.prod(np.clip((sub["Base_P%"].values / 100.0) - args.haircut, 0.05, 0.95)))
-            dec = float(np.prod([american_to_decimal(o) for o in sub["Odds"].values]))
-            all_buy = int((sub["_is_buy"] == 1).all())
-            combo_rows.append({
-                "Tier": "BUY_ONLY" if all_buy else "WATCH_MIX",
-                "Legs": n_legs,
-                "Books": "/".join(sorted(sub["Book"].unique())),
-                "Combo_Slip": " + ".join(f"{r['Player']} {r['Market']} {r['Side'][0]}{r['Line']}" for _, r in sub.iterrows()),
-                "Odds": f"{dec_to_am(dec):+d}",
-                "Base_Hit%": round(p_base * 100.0, 2),
-                "Worst_Hit%": round(p_worst * 100.0, 2),
-                "Base_EV%": round((p_base * dec - 1.0) * 100.0, 2),
-                "Worst_EV%": round((p_worst * dec - 1.0) * 100.0, 2),
-                "HC_EV%": round((p_hc * dec - 1.0) * 100.0, 2),
-                "Max_Spread": round(float(sub["Spread"].max()), 2),
-            })
+    max_l = max(2, min(4, int(args.max_legs)))
+    for pool in book_pools:
+        for n_legs in range(2, min(max_l, len(pool)) + 1):
+            for idxs in combinations(range(len(pool)), n_legs):
+                sub = pool.iloc[list(idxs)]
+                p_base = float(np.prod(sub["Base_P%"].values / 100.0))
+                p_worst = float(np.prod(sub["Min_P%"].values / 100.0))
+                p_hc = float(np.prod(np.clip((sub["Base_P%"].values / 100.0) - args.haircut, 0.05, 0.95)))
+                dec = float(np.prod([american_to_decimal(o) for o in sub["Odds"].values]))
+                all_buy = int((sub["_is_buy"] == 1).all())
+                combo_rows.append({
+                    "Tier": "BUY_ONLY" if all_buy else "WATCH_MIX",
+                    "Legs": n_legs,
+                    "Books": "/".join(sorted(sub["Book"].unique())),
+                    "Combo_Slip": " + ".join(f"{r['Player']} {r['Market']} {r['Side'][0]}{r['Line']}" for _, r in sub.iterrows()),
+                    "Odds": f"{dec_to_am(dec):+d}",
+                    "Base_Hit%": round(p_base * 100.0, 2),
+                    "Worst_Hit%": round(p_worst * 100.0, 2),
+                    "Base_EV%": round((p_base * dec - 1.0) * 100.0, 2),
+                    "Worst_EV%": round((p_worst * dec - 1.0) * 100.0, 2),
+                    "HC_EV%": round((p_hc * dec - 1.0) * 100.0, 2),
+                    "Max_Spread": round(float(sub["Spread"].max()), 2),
+                })
 
     print("\n" + "=" * 124)
     print(f"2. HIGHEST-RESILIENCE CROSS-GAME COMBINATIONS (BUY_ONLY First | Ranked by Worst-Case EV & Haircut -{args.haircut:.1%} EV)")

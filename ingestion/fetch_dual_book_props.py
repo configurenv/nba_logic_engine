@@ -28,7 +28,7 @@ SPORT_KEY = "basketball_nba"
 DEFAULT_MARKETS = ["player_points", "player_rebounds", "player_assists", "player_threes"]
 DEFAULT_BOOKS = [
     "betmgm", "draftkings", "fanduel", "betrivers", "espnbet",
-    "williamhill_us", "bovada", "betonlineag", "pinnacle", "novig", "prophetx",
+    "williamhill_us", "betonlineag", "pinnacle", "novig", "prophetx",
 ]
 PLAYABLE_SECONDARY_BOOKS = {
     "draftkings", "fanduel", "betrivers", "espnbet",
@@ -528,7 +528,11 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    book_list = [b.strip().lower() for b in args.books.split(",") if b.strip()][:10]
+    raw_books = [b.strip().lower() for b in args.books.split(",") if b.strip()]
+    if len(raw_books) > 10:
+        dropped_books = ", ".join(raw_books[10:])
+        print(f"[!] Bookmaker list exceeds 10-book 1-region cap; dropping: {dropped_books}")
+    book_list = raw_books[:10]
     market_list = [m.strip() for m in args.markets.split(",") if m.strip()] if args.markets else DEFAULT_MARKETS
     generate_dual_book_slate(
         bookmakers=book_list,

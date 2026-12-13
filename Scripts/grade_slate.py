@@ -126,6 +126,8 @@ def grade_date(slate_date: str) -> None:
             return
         print(f"[+] Loaded {len(day_logs)} player box-score rows from ESPN for {slate_date}.")
 
+    day_logs["MIN"] = pd.to_numeric(day_logs["MIN"], errors="coerce").fillna(0.0)
+    day_logs = day_logs[day_logs["MIN"] > 0.0].copy()
     day_logs["P_KEY"] = day_logs["PLAYER_NAME"].apply(sanitize_name)
     day_logs = day_logs.drop_duplicates(subset=["P_KEY"], keep="last")
     slate["P_KEY"] = slate["Player"].apply(sanitize_name)
@@ -149,6 +151,9 @@ def grade_date(slate_date: str) -> None:
     m_clip = np.clip(merged["NoVig_Prob_%"] / 100.0, 1e-6, 1.0 - 1e-6)
     merged["Brier"] = np.where(is_push, np.nan, (p_clip - merged["Won"]) ** 2)
     merged["Market_Brier"] = np.where(is_push, np.nan, (m_clip - merged["Won"]) ** 2)
+    if "Prior_Prob_%" in merged.columns:
+        pr_clip = np.clip(pd.to_numeric(merged["Prior_Prob_%"], errors="coerce") / 100.0, 1e-6, 1.0 - 1e-6)
+        merged["Prior_Brier"] = np.where(is_push | pr_clip.isna(), np.nan, (pr_clip - merged["Won"]) ** 2)
     merged["LogLoss"] = np.where(
         is_push,
         np.nan,
@@ -180,7 +185,8 @@ def grade_date(slate_date: str) -> None:
                 day_hist = day_hist[com_dt.isna() | (cap_dt < com_dt)].copy()
             if not day_hist.empty:
                 day_hist["P_KEY"] = day_hist["Player"].apply(sanitize_name)
-                day_hist = day_hist.sort_values("Captured_At_UTC")
+                day_hist["_cap_dt"] = pd.to_datetime(day_hist["Captured_At_UTC"], utc=True, errors="coerce")
+                day_hist = day_hist.dropna(subset=["_cap_dt"]).sort_values("_cap_dt")
                 mkt_rev = {
                     "POINTS": "PTS", "PLAYER_POINTS": "PTS", "PTS": "PTS",
                     "REBOUNDS": "REB", "PLAYER_REBOUNDS": "REB", "REB": "REB",
@@ -195,7 +201,6 @@ def grade_date(slate_date: str) -> None:
                 )
                 clv_vals, clv_est_vals, clv_prior_vals, clv_ev_vals, close_ms_vals, line_move_vals = [], [], [], [], [], []
                 min_close_gap = pd.Timedelta(minutes=15)
-                day_hist["_cap_dt"] = pd.to_datetime(day_hist["Captured_At_UTC"], utc=True, errors="coerce")
                 for _, r in merged.iterrows():
                     player_hist = day_hist[(day_hist["P_KEY"] == r["P_KEY"]) & (day_hist["Market"] == r["Market"])]
                     clv, clv_est, clv_prior, clv_ev, close_ms, line_mv = np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
@@ -286,8 +291,13 @@ def grade_date(slate_date: str) -> None:
     mod_b = float(merged["Brier"].mean())
     mkt_b = float(merged["Market_Brier"].mean())
     bss = (1.0 - (mod_b / mkt_b)) if mkt_b > 0 else float("nan")
+    prior_str = ""
+    if "Prior_Brier" in merged.columns and merged["Prior_Brier"].notna().any():
+        pb = float(merged["Prior_Brier"].mean())
+        pbss = (1.0 - (mod_b / pb)) if pb > 0 else float("nan")
+        prior_str = f" | SharpPrior: {pb:.4f} (BSS_Prior: {pbss:+.4f})"
     print(
-        f"  Overall MAE:   {merged['Abs_Err'].mean():.2f} | Model Brier: {mod_b:.4f} (Mkt: {mkt_b:.4f}, BSS: {bss:+.4f}) | "
+        f"  Overall MAE:   {merged['Abs_Err'].mean():.2f} | Model Brier: {mod_b:.4f} (Mkt: {mkt_b:.4f}, BSS: {bss:+.4f}){prior_str} | "
         f"LogLoss: {merged['LogLoss'].mean():.4f} (Mkt: {merged['Market_LogLoss'].mean():.4f})"
     )
     if "CLV_Est_Prob_Pts" in merged.columns and merged["CLV_Est_Prob_Pts"].notna().any():

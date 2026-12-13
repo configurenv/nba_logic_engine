@@ -45,12 +45,13 @@ def build_team_map() -> dict[str, str]:
     return m
 
 
-def _fetch_official_nba_pdf_injuries(session, target_date: str) -> dict[tuple[str, str], str]:
-    """Attempts to parse the latest official NBA injury report PDF for target_date."""
+def _fetch_official_nba_pdf_injuries(session, target_date: str, local_pdf: str = "") -> dict[tuple[str, str], str]:
+    """Attempts to parse a local or latest online official NBA injury report PDF for target_date."""
     official_map: dict[tuple[str, str], str] = {}
     try:
         from pypdf import PdfReader
     except ImportError:
+        print("[!] pypdf is not installed in nbanv; skipping Official NBA Injury PDF (install: ./nbanv/bin/pip install pypdf).")
         return official_map
 
     team_map = build_team_map()
@@ -70,16 +71,24 @@ def _fetch_official_nba_pdf_injuries(session, target_date: str) -> dict[tuple[st
         "09_30AM",
     ]
     pdf_bytes = None
-    for slot in slots:
-        pdf_url = f"https://ak-static.cms.nba.com/referee/injury/Injury-Report_{target_date}_{slot}.pdf"
-        try:
-            r = session.get(pdf_url, timeout=12)
-            if r.status_code == 200 and r.content[:4] == b"%PDF":
-                pdf_bytes = r.content
-                print(f"[+] Parsed Official NBA Injury PDF: Injury-Report_{target_date}_{slot}.pdf")
-                break
-        except Exception:
-            continue
+    if local_pdf:
+        lp = Path(local_pdf).expanduser()
+        if lp.exists():
+            pdf_bytes = lp.read_bytes()
+            print(f"[+] Parsed Local Official NBA Injury PDF: {lp.name}")
+        else:
+            print(f"[!] Local PDF not found: {lp}; probing NBA CMS...")
+    if pdf_bytes is None:
+        for slot in slots:
+            pdf_url = f"https://ak-static.cms.nba.com/referee/injury/Injury-Report_{target_date}_{slot}.pdf"
+            try:
+                r = session.get(pdf_url, timeout=12)
+                if r.status_code == 200 and r.content[:4] == b"%PDF":
+                    pdf_bytes = r.content
+                    print(f"[+] Parsed Official NBA Injury PDF: Injury-Report_{target_date}_{slot}.pdf")
+                    break
+            except Exception:
+                continue
 
     if not pdf_bytes:
         return official_map
@@ -124,7 +133,7 @@ def _fetch_official_nba_pdf_injuries(session, target_date: str) -> dict[tuple[st
     return official_map
 
 
-def refresh_injuries(session, target_date: str = "") -> None:
+def refresh_injuries(session, target_date: str = "", local_pdf: str = "") -> None:
     url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
     resp = session.get(url, timeout=20)
     if resp.status_code != 200:
@@ -132,7 +141,7 @@ def refresh_injuries(session, target_date: str = "") -> None:
         return
 
     op_date = target_date or datetime.now(NY_TZ).strftime("%Y-%m-%d")
-    official_map = _fetch_official_nba_pdf_injuries(session, op_date)
+    official_map = _fetch_official_nba_pdf_injuries(session, op_date, local_pdf=local_pdf)
 
     team_map = build_team_map()
     espn_records: dict[tuple[str, str], str] = {}
@@ -265,9 +274,44 @@ def refresh_referees(session, target_date: str) -> None:
     if "Game" not in nba_tbl.columns or "Crew Chief" not in nba_tbl.columns:
         return
 
-    existing = pd.read_csv(REF_OUT, encoding="utf-8-sig") if REF_OUT.exists() else pd.DataFrame(
-        columns=["Crew Chief", "Referee", "Game", "Date", "Pace_Factor", "PTS_Modifier", "AST_Modifier"]
-    )
+    canonical_ref_cols = [
+        "Crew Chief",
+        "Referee",
+        "Game",
+        "Date",
+        "Pace_Factor",
+        "PTS_Modifier",
+        "AST_Modifier",
+        "REB_Modifier",
+        "3PM_Modifier",
+    ]
+    if REF_OUT.exists():
+        existing = pd.read_csv(REF_OUT, encoding="utf-8-sig")
+        existing.columns = [str(c).strip() for c in existing.columns]
+        if "Crew_Chief" in existing.columns:
+            if "Crew Chief" in existing.columns:
+                existing["Crew Chief"] = existing["Crew Chief"].fillna(existing["Crew_Chief"])
+            else:
+                existing["Crew Chief"] = existing["Crew_Chief"]
+            existing = existing.drop(columns=["Crew_Chief"])
+        for col, default_val in [
+            ("Pace_Factor", 99.0),
+            ("PTS_Modifier", 1.00),
+            ("AST_Modifier", 1.00),
+            ("REB_Modifier", 1.00),
+            ("3PM_Modifier", 1.00),
+        ]:
+            if col not in existing.columns:
+                existing[col] = default_val
+            else:
+                existing[col] = pd.to_numeric(existing[col], errors="coerce").fillna(default_val)
+        for col in canonical_ref_cols:
+            if col not in existing.columns:
+                existing[col] = ""
+        existing = existing[canonical_ref_cols]
+    else:
+        existing = pd.DataFrame(columns=canonical_ref_cols)
+
     existing = existing[existing["Date"].astype(str).str.strip() != target_date]
 
     team_map = build_team_map()
@@ -311,25 +355,29 @@ def refresh_referees(session, target_date: str) -> None:
             "Pace_Factor": pace,
             "PTS_Modifier": pts_mod,
             "AST_Modifier": ast_mod,
+            "REB_Modifier": 1.00,
+            "3PM_Modifier": 1.00,
         })
 
     if new_rows:
-        combined = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True)
+        combined = pd.concat([existing, pd.DataFrame(new_rows, columns=canonical_ref_cols)], ignore_index=True)
+        combined = combined[canonical_ref_cols]
         combined.to_csv(REF_OUT, index=False, encoding="utf-8-sig")
         print(f"[+] Updated {REF_OUT.name}: {len(new_rows)} verified games for {target_date}.")
     else:
-        existing.to_csv(REF_OUT, index=False, encoding="utf-8-sig")
+        existing[canonical_ref_cols].to_csv(REF_OUT, index=False, encoding="utf-8-sig")
         print(f"[!] Referee table contains prior-day games (0 matchups matched {target_date}); cleared stale rows.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Refresh daily NBA injury report and referee assignments.")
     parser.add_argument("--date", type=str, default="", help="Target slate date (YYYY-MM-DD).")
+    parser.add_argument("--pdf", type=str, default="", help="Optional local path to official NBA Injury-Report PDF.")
     args = parser.parse_args()
     target_date = args.date or datetime.now(NY_TZ).strftime("%Y-%m-%d")
 
     session = curl_requests.Session(impersonate="chrome120")
-    refresh_injuries(session, target_date)
+    refresh_injuries(session, target_date, local_pdf=args.pdf)
     refresh_referees(session, target_date)
 
 

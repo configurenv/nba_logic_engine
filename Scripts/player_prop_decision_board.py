@@ -142,7 +142,7 @@ def main() -> None:
     watch = df_out[
         (~df_out["Action"].astype(str).str.startswith("BUY"))
         & (pd.to_numeric(df_out["MIN_HAT"], errors="coerce").fillna(0.0) >= 16.0)
-        & (df_out["Model_P%"].between(42.0, 68.0))
+        & (df_out["Model_P%"].between(48.0, 68.0))
         & (~df_out["Triggers"].astype(str).str.contains("MKT_SHOCK_TRAP|GTD", regex=True))
         & (df_out["Raw_P%"] >= 58.0)
         & (df_out["Perf_Z"] >= 0.30)

@@ -539,13 +539,14 @@ def fit_platt_calibration(
     l10_arr = pd.to_numeric(cal_df[f"{market}_L10"], errors="coerce").fillna(0.0).values
     min_l5 = pd.to_numeric(cal_df["MIN_L5"], errors="coerce").fillna(0.0).values
     min_l10 = pd.to_numeric(cal_df["MIN_L10"], errors="coerce").fillna(0.0).values
+    gp_arr = pd.to_numeric(cal_df.get("GP_PRIOR", 10.0), errors="coerce").fillna(10.0).values
     y_arr = pd.to_numeric(cal_df[market], errors="coerce").fillna(0.0).values
 
-    p_list, y_list = [], []
-    min_l10_floor = 0.45 if market == "FG3M" else 1.0
+    p_list, y_list, w_delta_list = [], [], []
+    min_l10_floor = 0.45 if market == "FG3M" else (1.5 if market == "AST" else 1.0)
     step = 1.0 if market in ("FG3M", "AST", "REB") else 2.0
     for i in range(len(cal_df)):
-        if max(min_l5[i], min_l10[i]) < 14.0 or l10_arr[i] < min_l10_floor:
+        if gp_arr[i] < 5.0 or max(min_l5[i], min_l10[i]) < 16.0 or l10_arr[i] < min_l10_floor:
             continue
         base_line = math.floor(float(l10_arr[i])) + 0.5
         for delta in (-step, 0.0, step):
@@ -555,6 +556,7 @@ def fit_platt_calibration(
             p_raw = _eval_q_over_prob(line, QUANTILES, q_mat[i])
             p_list.append(p_raw)
             y_list.append(1.0 if y_arr[i] > line else 0.0)
+            w_delta_list.append(1.0 if delta == 0.0 else 0.35)
 
     if len(p_list) < 120:
         return 0.0, 1.0, float("nan"), float("nan"), float("nan"), float("nan")
@@ -562,6 +564,8 @@ def fit_platt_calibration(
     p_arr = np.clip(np.asarray(p_list, dtype=float), 1e-4, 1.0 - 1e-4)
     y_bin = np.asarray(y_list, dtype=float)
     logits = np.log(p_arr / (1.0 - p_arr))
+    w_raw = np.asarray(w_delta_list, dtype=float) * np.exp(-0.5 * ((logits / 0.90) ** 2))
+    w_norm = w_raw / max(1e-9, float(np.sum(w_raw)))
 
     brier_before = float(np.mean((p_arr - y_bin) ** 2))
     ll_before = float(-np.mean(y_bin * np.log(p_arr) + (1.0 - y_bin) * np.log(1.0 - p_arr)))
@@ -571,10 +575,10 @@ def fit_platt_calibration(
         z = np.clip(a + b * logits, -12.0, 12.0)
         p_c = 1.0 / (1.0 + np.exp(-z))
         p_c = np.clip(p_c, 1e-6, 1.0 - 1e-6)
-        bce = -float(np.mean(y_bin * np.log(p_c) + (1.0 - y_bin) * np.log(1.0 - p_c)))
-        return bce + 0.015 * (a ** 2) + 0.025 * ((b - 1.0) ** 2)
+        bce = -float(np.sum(w_norm * (y_bin * np.log(p_c) + (1.0 - y_bin) * np.log(1.0 - p_c))))
+        return bce + 0.250 * (a ** 2) + 0.030 * ((b - 0.90) ** 2)
 
-    res = minimize(_obj, x0=np.array([0.0, 0.95]), method="L-BFGS-B", bounds=[(-0.30, 0.30), (0.65, 1.10)])
+    res = minimize(_obj, x0=np.array([0.0, 0.90]), method="L-BFGS-B", bounds=[(-0.08, 0.08), (0.65, 1.00)])
     a_hat, b_hat = (float(res.x[0]), float(res.x[1])) if res.success else (0.0, 1.0)
     p_after = np.clip(1.0 / (1.0 + np.exp(-np.clip(a_hat + b_hat * logits, -12.0, 12.0))), 1e-6, 1.0 - 1e-6)
     brier_after = float(np.mean((p_after - y_bin) ** 2))
@@ -605,7 +609,7 @@ def _chronological_three_way_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.D
 
 def train_quantile_models() -> None:
     print("=" * 88)
-    print("NBA LOGIC ENGINE -- TWO-STAGE MINUTES + QUANTILE XGBOOST TRAINER (V3.7 LEAK-FREE)")
+    print("NBA LOGIC ENGINE -- TWO-STAGE MINUTES + QUANTILE XGBOOST TRAINER (V3.8 LEAK-FREE)")
     print("=" * 88)
 
     if not XGB_AVAILABLE:
@@ -674,21 +678,17 @@ def train_quantile_models() -> None:
         cov_hi = float(np.mean(y_cal.values <= cal_preds[:, -1]))
 
         target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
-        target_hi = min(0.97, 0.90 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
         disp_scale = 1.0
         cal_cov = cov_80
-        if (cov_80 < target_cov) or (zero_lo_frac > 0.25 and cov_hi < target_hi):
+        if cov_80 < target_cov:
             q_med_arr = cal_preds[:, q_mid]
             for s in np.linspace(1.00, 1.40, 81):
                 q_lo = np.maximum(0.0, q_med_arr + s * (cal_preds[:, 0] - q_med_arr))
                 q_hi = np.maximum(0.0, q_med_arr + s * (cal_preds[:, -1] - q_med_arr))
                 c_s = float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi)))
-                c_hi = float(np.mean(y_cal.values <= q_hi))
                 disp_scale = float(s)
                 cal_cov = c_s
-                ok_both = c_s >= target_cov
-                ok_hi = (zero_lo_frac <= 0.25) or (c_hi >= target_hi)
-                if ok_both and ok_hi:
+                if c_s >= target_cov:
                     break
 
         cal_a, cal_b, b_pre, b_post, ll_pre, ll_post = fit_platt_calibration(cal_split, cal_preds, market, disp_scale)
@@ -728,7 +728,7 @@ def train_quantile_models() -> None:
 
     manifest = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "model_type": "xgb_quantile_v3_7",
+        "model_type": "xgb_quantile_v3_8",
         "quantiles": QUANTILES,
         "features": FEATURE_COLUMNS,
         "min_features": MIN_FEATURE_COLUMNS,
@@ -736,7 +736,7 @@ def train_quantile_models() -> None:
         "validation_metrics": metrics_summary,
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[+] Wrote V3.7 leak-free contract ({len(FEATURE_COLUMNS)} superset + MIN brain + Platt) -> {MANIFEST_PATH}")
+    print(f"[+] Wrote V3.8 leak-free contract ({len(FEATURE_COLUMNS)} superset + MIN brain + Platt) -> {MANIFEST_PATH}")
     print("=" * 88)
 
 

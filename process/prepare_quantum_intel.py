@@ -130,6 +130,10 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
 
         fga_l5_sum = l5["FGA"].sum()
         efg_l5 = float((l5["FGM"].sum() + 0.5 * l5["FG3M"].sum()) / fga_l5_sum) if fga_l5_sum > 0 else np.nan
+        fga_sea_sum = grp["FGA"].sum()
+        efg_sea_logs = float((grp["FGM"].sum() + 0.5 * grp["FG3M"].sum()) / fga_sea_sum) if fga_sea_sum > 0 else np.nan
+        fta_per36_logs = float(36.0 * (grp["FTA"].sum() / tot_min)) if tot_min > 10.0 else np.nan
+        whistle_logs = round(float(np.clip(0.88 + 0.024 * fta_per36_logs, 0.85, 1.15)), 3) if not np.isnan(fta_per36_logs) else np.nan
 
         last_team = (
             str(grp["TEAM_ABBREVIATION"].dropna().iloc[-1]).strip().upper()
@@ -177,6 +181,8 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
                 "REB_SHARE_PIT": round(float((grp["REB"].sum() + 26.0) / (grp["TM_REB"].fillna(44.0).sum() + 220.0)), 4),
                 "AST_SHARE_PIT": round(float((grp["AST"].sum() + 15.0) / (grp["TM_FGM"].fillna(41.0).sum() + 205.0)), 4),
                 "EFG_PCT_L5": round(efg_l5, 4) if not np.isnan(efg_l5) else np.nan,
+                "EFG_PCT_LOGS": round(efg_sea_logs, 4) if not np.isnan(efg_sea_logs) else np.nan,
+                "WHISTLE_LOGS": whistle_logs,
             }
         )
 
@@ -333,8 +339,14 @@ def compile_quantum_intel() -> None:
         if pbp_col in intel_df.columns:
             intel_df[pbp_col] = pd.to_numeric(intel_df[pbp_col], errors="coerce").fillna(0.0)
 
-    intel_df["EFG_PCT_L5"] = intel_df.get("EFG_PCT_L5", intel_df["EFG_PCT_STABLE"]).fillna(intel_df["EFG_PCT_STABLE"])
-    intel_df["EFG_DELTA_L5"] = np.round(intel_df["EFG_PCT_L5"] - intel_df["EFG_PCT_STABLE"], 4)
+    if "WHISTLE_LOGS" in intel_df.columns:
+        intel_df["WHISTLE_MULTIPLIER"] = pd.to_numeric(intel_df["WHISTLE_LOGS"], errors="coerce").fillna(intel_df["WHISTLE_MULTIPLIER"]).round(3)
+        intel_df.drop(columns=["WHISTLE_LOGS"], inplace=True)
+    efg_base = pd.to_numeric(intel_df.get("EFG_PCT_LOGS", intel_df["EFG_PCT_STABLE"]), errors="coerce").fillna(intel_df["EFG_PCT_STABLE"])
+    if "EFG_PCT_LOGS" in intel_df.columns:
+        intel_df.drop(columns=["EFG_PCT_LOGS"], inplace=True)
+    intel_df["EFG_PCT_L5"] = intel_df.get("EFG_PCT_L5", efg_base).fillna(efg_base)
+    intel_df["EFG_DELTA_L5"] = np.round(intel_df["EFG_PCT_L5"] - efg_base, 4)
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     intel_df.to_csv(OUTPUT_PATH, index=False, encoding="utf-8-sig")
