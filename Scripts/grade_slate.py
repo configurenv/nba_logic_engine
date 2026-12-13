@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import requests
 from scipy.optimize import brentq
+from scipy.stats import norm
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 LOGS_PATH = BASE_DIR / "Logs" / "Forensic_Game_Logs.csv"
@@ -180,14 +181,24 @@ def grade_date(slate_date: str) -> None:
             if not day_hist.empty:
                 day_hist["P_KEY"] = day_hist["Player"].apply(sanitize_name)
                 day_hist = day_hist.sort_values("Captured_At_UTC")
-                mkt_rev = {"POINTS": "PTS", "REBOUNDS": "REB", "ASSISTS": "AST", "THREES": "FG3M"}
-                day_hist["Market"] = day_hist["Prop Type"].astype(str).str.upper().map(lambda x: mkt_rev.get(x, x))
-                clv_vals, clv_est_vals, close_ms_vals, line_move_vals = [], [], [], []
+                mkt_rev = {
+                    "POINTS": "PTS", "PLAYER_POINTS": "PTS", "PTS": "PTS",
+                    "REBOUNDS": "REB", "PLAYER_REBOUNDS": "REB", "REB": "REB",
+                    "ASSISTS": "AST", "PLAYER_ASSISTS": "AST", "AST": "AST",
+                    "THREES": "FG3M", "PLAYER_THREES": "FG3M", "THREES_MADE": "FG3M",
+                    "3PM": "FG3M", "3P_MADE": "FG3M", "3PT_MADE": "FG3M", "FG3M": "FG3M",
+                }
+                day_hist["Market"] = (
+                    day_hist["Prop Type"].astype(str).str.upper().str.strip()
+                    .str.replace(r"[\s\-]+", "_", regex=True)
+                    .map(lambda x: mkt_rev.get(x, x))
+                )
+                clv_vals, clv_est_vals, clv_prior_vals, clv_ev_vals, close_ms_vals, line_move_vals = [], [], [], [], [], []
                 min_close_gap = pd.Timedelta(minutes=15)
                 day_hist["_cap_dt"] = pd.to_datetime(day_hist["Captured_At_UTC"], utc=True, errors="coerce")
                 for _, r in merged.iterrows():
                     player_hist = day_hist[(day_hist["P_KEY"] == r["P_KEY"]) & (day_hist["Market"] == r["Market"])]
-                    clv, clv_est, close_ms, line_mv = np.nan, np.nan, np.nan, np.nan
+                    clv, clv_est, clv_prior, clv_ev, close_ms, line_mv = np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
                     has_close = False
                     if not player_hist.empty:
                         hrow = player_hist.iloc[-1]
@@ -232,27 +243,38 @@ def grade_date(slate_date: str) -> None:
                                 close_offers.append((float(ms_val), float(fair_o)))
 
                         if close_offers:
-                            close_ms, fair_o = close_offers[0]
+                            # Prefer exact milestone match first (Consensus before single-book), else Priority-1 Consensus
+                            exact_matches = [co for co in close_offers if abs(co[0] - target_ms) <= 1e-6]
+                            close_ms, fair_o = exact_matches[0] if exact_matches else close_offers[0]
                             line_mv = round((close_ms - target_ms) if r["Side"] == "OVER" else (target_ms - close_ms), 2)
                             close_p = fair_o if r["Side"] == "OVER" else (1.0 - fair_o)
                             open_p_pct = float(r["NoVig_Prob_%"])
+                            prior_open_pct = float(r["Prior_Prob_%"]) if ("Prior_Prob_%" in merged.columns and pd.notna(r.get("Prior_Prob_%"))) else open_p_pct
                             if abs(close_ms - target_ms) <= 1e-6:
-                                clv = round((close_p * 100.0) - open_p_pct, 2)
+                                p_close_at_target = close_p
+                                clv = round((p_close_at_target * 100.0) - open_p_pct, 2)
                                 clv_est = clv
                             else:
-                                sigma = max(0.5, float(r.get("Proj_Std", 2.0)))
-                                exp_t = float(r.get("Expected_Target", target_ms))
-                                z = (target_ms - exp_t) / sigma
-                                local_pdf = (1.0 / (math.sqrt(2.0 * math.pi) * sigma)) * math.exp(-0.5 * (z ** 2))
-                                clv_est = round(((close_p * 100.0) - open_p_pct) + (100.0 * line_mv * local_pdf), 2)
+                                sigma = max(0.65, float(r.get("Proj_Std", 2.0)))
+                                z_close = float(norm.ppf(max(1e-4, min(1.0 - 1e-4, close_p))))
+                                p_close_at_target = float(norm.cdf(z_close + (line_mv / sigma)))
+                                clv_est = round((p_close_at_target * 100.0) - open_p_pct, 2)
+                            clv_prior = round((p_close_at_target * 100.0) - prior_open_pct, 2)
+                            exec_o = float(r["Odds"])
+                            exec_dec = (exec_o / 100.0 + 1.0) if exec_o > 0 else (100.0 / abs(exec_o) + 1.0)
+                            clv_ev = round((p_close_at_target * exec_dec - 1.0) * 100.0, 2)
                     clv_vals.append(clv)
                     clv_est_vals.append(clv_est)
+                    clv_prior_vals.append(clv_prior)
+                    clv_ev_vals.append(clv_ev)
                     close_ms_vals.append(close_ms)
                     line_move_vals.append(line_mv)
                 merged["Close_Milestone"] = close_ms_vals
                 merged["CLV_Line_Move"] = line_move_vals
                 merged["CLV_Prob_Pts"] = clv_vals
                 merged["CLV_Est_Prob_Pts"] = clv_est_vals
+                merged["CLV_Prior_Pts"] = clv_prior_vals
+                merged["CLV_EV_%"] = clv_ev_vals
 
     out_path = SIM_DIR / f"GRADED_SLATE_{slate_date}.csv"
     merged.drop(columns=["P_KEY"]).to_csv(out_path, index=False, encoding="utf-8-sig")

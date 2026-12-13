@@ -25,8 +25,10 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from Scripts.run_daily_apex_ev import (
+    MARKET_LOGIT_CALIBRATION,
     MARKET_MODEL_WEIGHTS,
     UnifiedApexEngine,
+    apply_logit_calibration,
     interp_quantile_over_prob,
     log_odds_pool,
     sanitize_name,
@@ -246,7 +248,10 @@ def run_counterfactual_scenarios(
         q_vec = sorted(max(0.0, q_med + disp * (v - q_med)) for v in raw_q)
         proj = max(0.1, float(np.dot(q_vec, [0.13, 0.215, 0.25, 0.235, 0.17])))
         raw_over = interp_quantile_over_prob(line, engine.quantiles, q_vec, scale_mult=1.0)
-        cal_over = log_odds_pool(raw_over, novig_over, weight_model=MARKET_MODEL_WEIGHTS.get(mkt, 0.18))
+        cal_a, cal_b = engine.logit_calibration.get(mkt, MARKET_LOGIT_CALIBRATION.get(mkt, (0.0, 1.0)))
+        _mw_sc = pd.to_numeric(row.get("Model_Weight"), errors="coerce")
+        w_sc = float(_mw_sc) if pd.notna(_mw_sc) else MARKET_MODEL_WEIGHTS.get(mkt, 0.16)
+        cal_over = log_odds_pool(apply_logit_calibration(raw_over, cal_a, cal_b), novig_over, weight_model=w_sc)
         return m_hat, proj, raw_over, cal_over, q_vec
 
     scenarios = [
@@ -294,7 +299,10 @@ def run_counterfactual_scenarios(
             sim_vals[mask] = np.interp(u_draws[mask], qs, np.array(q_by_regime[r_name], dtype=float))
 
     mc_raw_over = float(np.mean(sim_vals > line))
-    mc_cal_over = log_odds_pool(mc_raw_over, novig_over, weight_model=MARKET_MODEL_WEIGHTS.get(mkt, 0.18))
+    cal_a_mc, cal_b_mc = engine.logit_calibration.get(mkt, MARKET_LOGIT_CALIBRATION.get(mkt, (0.0, 1.0)))
+    _mw_mc = pd.to_numeric(row.get("Model_Weight"), errors="coerce")
+    w_mc = float(_mw_mc) if pd.notna(_mw_mc) else MARKET_MODEL_WEIGHTS.get(mkt, 0.16)
+    mc_cal_over = log_odds_pool(apply_logit_calibration(mc_raw_over, cal_a_mc, cal_b_mc), novig_over, weight_model=w_mc)
     sc_rows.append({
         "Scenario": f"6. PBP Regime MC ({sims:,} sims)",
         "MIN_HAT": round(sc_rows[0]["MIN_HAT"], 1),

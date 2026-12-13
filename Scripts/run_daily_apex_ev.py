@@ -27,7 +27,7 @@ import pandas as pd
 from nba_api.stats.static import teams as nba_static_teams
 from scipy.interpolate import PchipInterpolator
 from scipy.optimize import brentq
-from scipy.stats import nbinom, poisson, skewnorm
+from scipy.stats import nbinom, norm, poisson, skewnorm
 
 try:
     import xgboost as xgb
@@ -56,10 +56,19 @@ BRAIN_PATHS = {
 }
 
 MARKET_MODEL_WEIGHTS = {
-    "PTS": 0.22,
-    "REB": 0.22,
-    "AST": 0.12,
-    "FG3M": 0.18,
+    "PTS": 0.16,
+    "REB": 0.18,
+    "AST": 0.11,
+    "FG3M": 0.15,
+}
+MAX_SHOCK_LOGIT_DIV = 1.65
+
+# Out-of-sample logit recalibration (intercept, slope) applied to raw quantile CDF before pooling
+MARKET_LOGIT_CALIBRATION = {
+    "PTS": (0.00, 0.96),
+    "REB": (0.00, 0.96),
+    "AST": (0.00, 0.78),
+    "FG3M": (0.00, 0.92),
 }
 
 NEUTRAL_SITE_GAMES: set[tuple[str, frozenset[str]]] = {
@@ -178,7 +187,8 @@ def compute_novig_probs(over_odds, under_odds) -> tuple[float | None, float | No
         except Exception:
             fair_over = p_over / total_imp
             return fair_over, 1.0 - fair_over, True
-    fair_one_way = max(0.03, min(0.97, p_over - 0.024))
+    # Power de-vig for 1-way offers: k=1.072 matches -110/-110 half-vig with favorite-longshot scaling
+    fair_one_way = max(0.03, min(0.97, float(p_over ** 1.072)))
     return fair_one_way, 1.0 - fair_one_way, False
 
 
@@ -191,14 +201,31 @@ def calc_fractional_kelly(prob_win: float, american_odds: float, fraction: float
     return round(min(cap, full_kelly * fraction), 4)
 
 
-def log_odds_pool(p_model: float, p_market: float, weight_model: float = 0.18) -> float:
-    """Logarithmic opinion pool (Genest & Zidek 1986) preserving external Bayesian calibration."""
+def apply_logit_calibration(p_raw: float, intercept: float = 0.0, slope: float = 1.0) -> float:
+    """Applies out-of-sample Platt logit calibration before Bayesian pooling."""
+    rc = max(1e-4, min(1.0 - 1e-4, float(p_raw)))
+    z = max(-10.0, min(10.0, float(intercept) + float(slope) * math.log(rc / (1.0 - rc))))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def log_odds_pool(
+    p_model: float,
+    p_market: float,
+    weight_model: float = 0.16,
+    huber_core: float = 0.90,
+    huber_tail: float = 0.50,
+) -> float:
+    """Piecewise Soft-Huber log-odds pool: exact linear inside +/-0.90 logits, smooth cap at 1.40."""
     pm = max(1e-4, min(1.0 - 1e-4, float(p_model)))
     pk = max(1e-4, min(1.0 - 1e-4, float(p_market)))
     logit_m = math.log(pm / (1.0 - pm))
     logit_k = math.log(pk / (1.0 - pk))
-    pooled_logit = (weight_model * logit_m) + ((1.0 - weight_model) * logit_k)
-    return 1.0 / (1.0 + math.exp(-pooled_logit))
+    delta = logit_m - logit_k
+    if huber_core > 0.0 and abs(delta) > huber_core:
+        sign = 1.0 if delta >= 0.0 else -1.0
+        delta = sign * (huber_core + huber_tail * math.tanh((abs(delta) - huber_core) / huber_tail))
+    pooled_logit = logit_k + (weight_model * delta)
+    return 1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, pooled_logit))))
 
 
 def interp_quantile_over_prob(
@@ -220,7 +247,13 @@ def interp_quantile_over_prob(
     uq = np.array([knot_map[k] for k in ux], dtype=float)
 
     if len(ux) < 2:
-        return 0.50
+        base_x = float(ux[0]) if len(ux) == 1 else 0.0
+        if milestone <= base_x:
+            cdf_deg = float(uq[0]) * math.exp(-max(0.0, base_x - milestone) / 0.75) if len(uq) == 1 else 0.50
+        else:
+            tail_q = float(uq[0]) if len(uq) == 1 else 0.50
+            cdf_deg = 1.0 - max(0.055, (1.0 - min(0.90, tail_q)) * math.exp(-(milestone - base_x) / 0.75))
+        return float(max(0.055, min(0.945, 1.0 - max(0.0, min(1.0, cdf_deg)))))
 
     iqr_span = max(0.75, (ux[-1] - ux[0]) / 2.56)
     if milestone <= ux[0]:
@@ -282,6 +315,7 @@ class UnifiedApexEngine:
         self.quantiles: list[float] = [0.10, 0.25, 0.50, 0.75, 0.90]
         self.is_quantile_model: bool = False
         self.dispersion_scales: dict[str, float] = {}
+        self.logit_calibration: dict[str, tuple[float, float]] = {}
 
     def load_dependencies(self, slate_date: str) -> None:
         if not INTEL_PATH.exists():
@@ -418,7 +452,7 @@ class UnifiedApexEngine:
                     if "@" in raw_game:
                         a, h = raw_game.split("@", 1)
                         self.referee_mods[f"{h}@{a}"] = mod
-                print(f"[+] Referee crew modifiers active for {slate_date}: {len(today_refs)} games")
+                print(f"[+] Referee crew sheet loaded for {slate_date}: {len(today_refs)} games (post-hoc mult disabled)")
 
         if MANIFEST_PATH.exists():
             manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -432,6 +466,14 @@ class UnifiedApexEngine:
                 m: float(info.get("dispersion_scale", 1.08 if m in ("PTS", "AST", "REB") else 1.0))
                 for m, info in val_m.items()
                 if isinstance(info, dict)
+            }
+            self.logit_calibration = {
+                m: (
+                    float(info.get("logit_intercept", MARKET_LOGIT_CALIBRATION.get(m, (0.0, 1.0))[0])),
+                    float(info.get("logit_slope", MARKET_LOGIT_CALIBRATION.get(m, (0.0, 1.0))[1])),
+                )
+                for m, info in val_m.items()
+                if isinstance(info, dict) and ("logit_slope" in info)
             }
 
         if XGB_AVAILABLE:
@@ -567,11 +609,14 @@ class UnifiedApexEngine:
             **opp_all,
         }
         cols = cols or self.feature_cols or list(combined.keys())
-        if not getattr(self, "_warned_missing_feats", False):
-            missing = [c for c in cols if c not in combined]
-            if missing:
-                print(f"[!] Feature contract note: {len(missing)} manifest features defaulted to 0.0: {missing}")
-            self._warned_missing_feats = True
+        warned_set = getattr(self, "_warned_missing_feats_set", None)
+        if warned_set is None:
+            warned_set = set()
+            self._warned_missing_feats_set = warned_set
+        new_missing = [c for c in cols if c not in combined and c not in warned_set]
+        if new_missing:
+            print(f"[!] Feature contract note: {len(new_missing)} manifest features defaulted to 0.0: {new_missing}")
+            warned_set.update(new_missing)
         return [float(combined.get(c, 0.0)) for c in cols]
 
     def run(self, include_alternates: bool = False, target_date: str = "", props_file: str = "") -> None:
@@ -630,7 +675,9 @@ class UnifiedApexEngine:
             try:
                 pb_df = pd.read_csv(PLAYABLE_BOARD_PATH, encoding="utf-8-sig")
                 if not pb_df.empty and "Game_Date" in pb_df.columns:
-                    pb_day = pb_df[pb_df["Game_Date"].astype(str).str.strip() == slate_date]
+                    pb_day = pb_df[pb_df["Game_Date"].astype(str).str.strip() == slate_date].copy()
+                    if "Is_Live" in pb_day.columns:
+                        pb_day = pb_day[pd.to_numeric(pb_day["Is_Live"], errors="coerce").fillna(0) == 0]
                     for _, pr in pb_day.iterrows():
                         pb_mkt = normalize_market(str(pr.get("Prop Type", "")), include_alternates=include_alternates)
                         pb_pk = sanitize_name(pr.get("Player", ""))
@@ -818,14 +865,22 @@ class UnifiedApexEngine:
                     triggers.append(f"F09_VAC({vac_boost:.3f}x)")
 
             spread_raw = pd.to_numeric(row.get("Spread_Home"), errors="coerce")
-            if pd.notna(spread_raw) and abs(float(spread_raw)) >= 12.5 and usg_pct >= 0.26:
-                mean_val *= 0.97
+            # Only apply blowout downside adjustment when sharp consensus is thin (<3 books) to prevent double-counting
+            if cons_books_n < 3 and pd.notna(spread_raw) and abs(float(spread_raw)) >= 12.5 and usg_pct >= 0.26:
+                if q_vec is not None and len(q_vec) == 5:
+                    # Asymmetric lower-tail widening (blowout expands downside risk without shrinking variance)
+                    q_vec = sorted([
+                        max(0.0, q_vec[0] * 0.93),
+                        max(0.0, q_vec[1] * 0.95),
+                        max(0.0, q_vec[2] * 0.98),
+                        q_vec[3],
+                        q_vec[4],
+                    ])
+                    mean_val = max(0.1, float(np.dot(q_vec, [0.13, 0.215, 0.25, 0.235, 0.17])))
+                else:
+                    mean_val *= 0.97
                 triggers.append(f"F24_BLOWOUT({abs(float(spread_raw)):.1f})")
-
-            garbage_share = _safe_float(profile.get("GARBAGE_SHOT_SHARE"), 0.0)
-            if market in ("PTS", "FG3M") and garbage_share > 0.25:
-                mean_val *= 0.95
-                triggers.append(f"PBP_GARB({garbage_share:.0%})")
+            # Post-hoc PBP_GARB penalty disabled: Q4_SHOT_SHARE_PIT and MIN_HAT are native XGBoost inputs.
 
             # Anti-Poisoning Governor: cap post-model drift to +/-25%
             shift = mean_val / max(0.1, baseline_mean)
@@ -878,17 +933,31 @@ class UnifiedApexEngine:
                 else:
                     raw_over = fallback_over_prob(milestone, mean_val, std_val, market)
 
-                # Anchor Bayesian pooling to multi-book consensus when available at the same milestone
+                # Anchor Bayesian pooling to multi-book consensus (exact match or probit-shifted <=1.0 pt)
                 cons_ms = pd.to_numeric(row.get("Consensus_Milestone"), errors="coerce")
                 cons_p = pd.to_numeric(row.get("Consensus_NoVig_Over"), errors="coerce")
-                prior_over = (
-                    float(cons_p)
-                    if (pd.notna(cons_ms) and pd.notna(cons_p) and abs(float(cons_ms) - milestone) < 1e-6)
-                    else fair_over
-                )
-                base_w = MARKET_MODEL_WEIGHTS.get(market, 0.18)
-                model_weight = base_w if is_two_way else round(base_w * 0.70, 3)
-                cal_over = log_odds_pool(raw_over, prior_over, weight_model=model_weight)
+                if pd.notna(cons_ms) and pd.notna(cons_p) and 0.01 <= float(cons_p) <= 0.99:
+                    ms_diff = float(cons_ms) - milestone
+                    if abs(ms_diff) < 1e-6:
+                        prior_over = float(cons_p)
+                    elif abs(ms_diff) <= 1.0 and cons_books_n >= 3:
+                        z_c = float(norm.ppf(max(1e-4, min(1.0 - 1e-4, float(cons_p)))))
+                        cons_shifted = float(norm.cdf(z_c + (ms_diff / max(0.65, std_val))))
+                        prior_over = log_odds_pool(cons_shifted, fair_over, weight_model=0.50)
+                    else:
+                        prior_over = fair_over
+                else:
+                    prior_over = fair_over
+                # Per-market logit temperature/intercept calibration (manifest OOS Platt with safe fallback)
+                cal_a, cal_b = self.logit_calibration.get(market, MARKET_LOGIT_CALIBRATION.get(market, (0.0, 1.0)))
+                raw_cal_over = apply_logit_calibration(raw_over, cal_a, cal_b)
+                p_rc_c = max(1e-4, min(1.0 - 1e-4, raw_cal_over))
+                p_pr_c = max(1e-4, min(1.0 - 1e-4, prior_over))
+                logit_div = abs(math.log(p_rc_c / (1.0 - p_rc_c)) - math.log(p_pr_c / (1.0 - p_pr_c)))
+                liq_mult = 1.12 if cons_books_n < 4 else 1.00
+                base_w = MARKET_MODEL_WEIGHTS.get(market, 0.16) * liq_mult
+                model_weight = round(base_w if is_two_way else (base_w * 0.70), 4)
+                cal_over = log_odds_pool(raw_cal_over, prior_over, weight_model=model_weight)
                 prob_over = round(max(0.50, min(99.50, cal_over * 100.0)), 2)
                 prob_under = round(100.0 - prob_over, 2)
 
@@ -896,13 +965,13 @@ class UnifiedApexEngine:
                 over_american = int(float(over_odds_raw))
                 ev_over = round((prob_over / 100.0) - fair_over, 4)
                 ret_over = round((prob_over / 100.0) * american_to_decimal(over_american) - 1.0, 4)
-                perf_z_over = round((mean_val - milestone) / max(0.5, std_val), 3)
+                perf_z_over = round(float(norm.ppf(max(0.01, min(0.99, raw_cal_over)))), 3)
                 cand_over = {
                     "Side": "OVER",
                     "Book": book_name,
                     "Milestone": milestone,
                     "Odds": over_american,
-                    "Raw_Model_Prob_%": round(raw_over * 100.0, 2),
+                    "Raw_Model_Prob_%": round(raw_cal_over * 100.0, 2),
                     "Perf_Z_Score": perf_z_over,
                     "Model_Prob_%": prob_over,
                     "Prior_Prob_%": round(prior_over * 100.0, 2),
@@ -911,9 +980,11 @@ class UnifiedApexEngine:
                     "Overround": overround,
                     "EV_Edge": ev_over,
                     "EV_Return": ret_over,
+                    "Model_Weight": model_weight,
+                    "Logit_Div": round(logit_div, 3),
                     "Two_Way": is_two_way,
                 }
-                if best_offer is None or cand_over["EV_Return"] > best_offer["EV_Return"]:
+                if best_offer is None or (cand_over["Two_Way"], cand_over["EV_Return"]) > (best_offer["Two_Way"], best_offer["EV_Return"]):
                     best_offer = cand_over
                 if book_name not in per_book_best or cand_over["EV_Return"] > per_book_best[book_name]["EV_Return"]:
                     per_book_best[book_name] = cand_over
@@ -922,13 +993,13 @@ class UnifiedApexEngine:
                     under_american = int(float(under_odds_raw))
                     ev_under = round((prob_under / 100.0) - fair_under, 4)
                     ret_under = round((prob_under / 100.0) * american_to_decimal(under_american) - 1.0, 4)
-                    perf_z_under = round((milestone - mean_val) / max(0.5, std_val), 3)
+                    perf_z_under = round(float(norm.ppf(max(0.01, min(0.99, 1.0 - raw_cal_over)))), 3)
                     cand_under = {
                         "Side": "UNDER",
                         "Book": book_name,
                         "Milestone": milestone,
                         "Odds": under_american,
-                        "Raw_Model_Prob_%": round((1.0 - raw_over) * 100.0, 2),
+                        "Raw_Model_Prob_%": round((1.0 - raw_cal_over) * 100.0, 2),
                         "Perf_Z_Score": perf_z_under,
                         "Model_Prob_%": prob_under,
                         "Prior_Prob_%": round((1.0 - prior_over) * 100.0, 2),
@@ -937,9 +1008,11 @@ class UnifiedApexEngine:
                         "Overround": overround,
                         "EV_Edge": ev_under,
                         "EV_Return": ret_under,
+                        "Model_Weight": model_weight,
+                        "Logit_Div": round(logit_div, 3),
                         "Two_Way": is_two_way,
                     }
-                    if best_offer is None or cand_under["EV_Return"] > best_offer["EV_Return"]:
+                    if best_offer is None or (cand_under["Two_Way"], cand_under["EV_Return"]) > (best_offer["Two_Way"], best_offer["EV_Return"]):
                         best_offer = cand_under
                     if book_name not in per_book_best or cand_under["EV_Return"] > per_book_best[book_name]["EV_Return"]:
                         per_book_best[book_name] = cand_under
@@ -960,17 +1033,20 @@ class UnifiedApexEngine:
             # Universal UNDER market-shock guard: blocks lines marked up >=15% AND >=0.85 sigma (injury/promotion news)
             under_shock_z = (best_offer["Milestone"] - mean_val) / max(1.0, std_val)
             under_shock_ratio = best_offer["Milestone"] / max(0.5, mean_val)
-            shock_ok = not (
-                best_offer["Side"] == "UNDER"
-                and (
-                    (under_shock_ratio >= 1.15 and under_shock_z >= 0.85)
-                    or (min_l10 < 20.0 and under_shock_z > 1.25)
+            shock_ok = (
+                best_offer.get("Logit_Div", 0.0) <= MAX_SHOCK_LOGIT_DIV
+                and not (
+                    best_offer["Side"] == "UNDER"
+                    and (
+                        (under_shock_ratio >= 1.15 and under_shock_z >= 0.85)
+                        or (min_l10 < 20.0 and under_shock_z > 1.25)
+                    )
                 )
             )
             if not shock_ok:
                 triggers.append("MKT_SHOCK_TRAP")
             perf_aligned = (best_offer["Raw_Model_Prob_%"] >= 52.0) and (best_offer["Perf_Z_Score"] >= 0.10)
-            under_mkt_aligned = (best_offer["Side"] != "UNDER") or (best_offer["NoVig_Prob_%"] >= 50.0) or (p_key in self.penalties)
+            under_mkt_aligned = (best_offer["Side"] != "UNDER") or (min(best_offer["Prior_Prob_%"], best_offer["NoVig_Prob_%"]) >= 50.0) or (p_key in self.penalties)
             base_gate = (
                 best_offer["Two_Way"]
                 and perf_aligned
@@ -1031,6 +1107,8 @@ class UnifiedApexEngine:
                     "Perf_Z_Score": best_offer["Perf_Z_Score"],
                     "Model_Prob_%": best_offer["Model_Prob_%"],
                     "Prior_Prob_%": best_offer["Prior_Prob_%"],
+                    "Model_Weight": best_offer["Model_Weight"],
+                    "Logit_Div": best_offer["Logit_Div"],
                     "NoVig_Prob_%": best_offer["NoVig_Prob_%"],
                     "Overround": best_offer["Overround"],
                     "EV_Edge": best_offer["EV_Edge"],
@@ -1046,15 +1124,18 @@ class UnifiedApexEngine:
                 bk_req = (self.min_ev if bk_off["Side"] == "OVER" else (self.min_ev + 0.005)) + b2b_pen
                 bk_shock_z = (bk_off["Milestone"] - mean_val) / max(1.0, std_val)
                 bk_shock_ratio = bk_off["Milestone"] / max(0.5, mean_val)
-                bk_shock_ok = not (
-                    bk_off["Side"] == "UNDER"
-                    and (
-                        (bk_shock_ratio >= 1.15 and bk_shock_z >= 0.85)
-                        or (min_l10 < 20.0 and bk_shock_z > 1.25)
+                bk_shock_ok = (
+                    bk_off.get("Logit_Div", 0.0) <= MAX_SHOCK_LOGIT_DIV
+                    and not (
+                        bk_off["Side"] == "UNDER"
+                        and (
+                            (bk_shock_ratio >= 1.15 and bk_shock_z >= 0.85)
+                            or (min_l10 < 20.0 and bk_shock_z > 1.25)
+                        )
                     )
                 )
                 bk_perf_aligned = (bk_off["Raw_Model_Prob_%"] >= 52.0) and (bk_off["Perf_Z_Score"] >= 0.10)
-                bk_under_mkt = (bk_off["Side"] != "UNDER") or (bk_off["NoVig_Prob_%"] >= 50.0) or (p_key in self.penalties)
+                bk_under_mkt = (bk_off["Side"] != "UNDER") or (min(bk_off["Prior_Prob_%"], bk_off["NoVig_Prob_%"]) >= 50.0) or (p_key in self.penalties)
                 bk_buy = (
                     bk_off["Two_Way"]
                     and bk_perf_aligned
@@ -1106,20 +1187,30 @@ class UnifiedApexEngine:
         if slate_out.exists():
             df_prev = pd.read_csv(slate_out, encoding="utf-8-sig")
             if not df_prev.empty and "Matchup" in df_prev.columns:
-                if {"Matchup", "Player", "Market", "Props_Captured_UTC"}.issubset(df_prev.columns):
-                    prev_ts = {}
+                req_ts_cols = {"Matchup", "Player", "Market", "Book", "Side", "Milestone", "Odds", "Props_Captured_UTC"}
+                if req_ts_cols.issubset(df_prev.columns):
+                    prev_offer_ts = {}
                     for _, pr in df_prev.iterrows():
-                        k_ts = (str(pr["Matchup"]), str(pr["Player"]), str(pr["Market"]))
-                        ts_val = str(pr["Props_Captured_UTC"])
-                        if ts_val and ts_val.lower() != "nan":
-                            if k_ts not in prev_ts or ts_val < prev_ts[k_ts]:
-                                prev_ts[k_ts] = ts_val
-                    df_new["Props_Captured_UTC"] = [
-                        min(str(r["Props_Captured_UTC"]), prev_ts[(str(r["Matchup"]), str(r["Player"]), str(r["Market"]))])
-                        if (str(r["Matchup"]), str(r["Player"]), str(r["Market"])) in prev_ts
-                        else str(r["Props_Captured_UTC"])
-                        for _, r in df_new.iterrows()
-                    ]
+                        k_off = (
+                            str(pr["Matchup"]), str(pr["Player"]), str(pr["Market"]),
+                            str(pr["Book"]), str(pr["Side"]), str(pr["Milestone"]), str(pr["Odds"]),
+                        )
+                        ts_dt = pd.to_datetime(pr["Props_Captured_UTC"], utc=True, errors="coerce")
+                        if pd.notna(ts_dt):
+                            if k_off not in prev_offer_ts or ts_dt < prev_offer_ts[k_off]:
+                                prev_offer_ts[k_off] = ts_dt
+                    resolved_ts = []
+                    for _, r in df_new.iterrows():
+                        k_off = (
+                            str(r["Matchup"]), str(r["Player"]), str(r["Market"]),
+                            str(r["Book"]), str(r["Side"]), str(r["Milestone"]), str(r["Odds"]),
+                        )
+                        cur_dt = pd.to_datetime(r["Props_Captured_UTC"], utc=True, errors="coerce")
+                        if k_off in prev_offer_ts and pd.notna(cur_dt):
+                            resolved_ts.append(min(cur_dt, prev_offer_ts[k_off]).isoformat())
+                        else:
+                            resolved_ts.append(str(r["Props_Captured_UTC"]))
+                    df_new["Props_Captured_UTC"] = resolved_ts
                 active_matchups = set(df_new["Matchup"].unique())
                 df_locked = df_prev[~df_prev["Matchup"].isin(active_matchups)]
                 df_all = pd.concat([df_locked, df_new], ignore_index=True)

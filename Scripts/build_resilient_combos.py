@@ -26,9 +26,11 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from Scripts.run_daily_apex_ev import (
+    MARKET_LOGIT_CALIBRATION,
     MARKET_MODEL_WEIGHTS,
     UnifiedApexEngine,
     american_to_decimal,
+    apply_logit_calibration,
     interp_quantile_over_prob,
     log_odds_pool,
     sanitize_name,
@@ -76,7 +78,8 @@ def stress_test_player(engine: UnifiedApexEngine, row: pd.Series, slate_date: st
     base_min = float(row.get("MIN_HAT", profile.get("MIN_L10", 24.0)))
     m_cols = engine.market_feature_cols.get(mkt, engine.feature_cols)
     disp = engine.dispersion_scales.get(mkt, 1.0)
-    w_m = MARKET_MODEL_WEIGHTS.get(mkt, 0.18)
+    _mw_raw = pd.to_numeric(row.get("Model_Weight"), errors="coerce")
+    w_m = float(_mw_raw) if pd.notna(_mw_raw) else MARKET_MODEL_WEIGHTS.get(mkt, 0.16)
 
     def _run_one(min_mult: float = 1.0, min_add: float = 0.0, rate_mult: float = 1.0, pace_delta: float = 0.0) -> float:
         prof_mod = dict(profile)
@@ -102,7 +105,8 @@ def stress_test_player(engine: UnifiedApexEngine, row: pd.Series, slate_date: st
         q_med = raw_q[2]
         q_vec = sorted(max(0.0, q_med + disp * (v - q_med)) for v in raw_q)
         raw_over = interp_quantile_over_prob(line, engine.quantiles, q_vec, scale_mult=1.0)
-        cal_over = log_odds_pool(raw_over, prior_over, weight_model=w_m)
+        cal_a, cal_b = engine.logit_calibration.get(mkt, MARKET_LOGIT_CALIBRATION.get(mkt, (0.0, 1.0)))
+        cal_over = log_odds_pool(apply_logit_calibration(raw_over, cal_a, cal_b), prior_over, weight_model=w_m)
         return cal_over if side == "OVER" else (1.0 - cal_over)
 
     sc_probs = {
@@ -155,7 +159,8 @@ def main() -> None:
     slate = pd.read_csv(slate_path, encoding="utf-8-sig")
     is_buy = slate["Action"].astype(str).str.startswith("BUY")
     if args.include_watchlist:
-        under_ok = (slate["Side"].str.upper() != "UNDER") | (slate["NoVig_Prob_%"] >= 50.0)
+        prior_col = slate["Prior_Prob_%"] if "Prior_Prob_%" in slate.columns else slate["NoVig_Prob_%"]
+        under_ok = (slate["Side"].str.upper() != "UNDER") | (np.minimum(prior_col.fillna(0.0), slate["NoVig_Prob_%"]) >= 50.0)
         is_watch = (
             (~is_buy)
             & under_ok

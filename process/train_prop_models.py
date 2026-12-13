@@ -9,6 +9,7 @@ Stage 2: Per-market 5-quantile XGBoost brains conditioned on out-of-fold MIN_HAT
 """
 
 import json
+import math
 import re
 import unicodedata
 from collections import defaultdict
@@ -17,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.interpolate import PchipInterpolator
+from scipy.optimize import minimize
 
 try:
     import xgboost as xgb
@@ -78,21 +81,21 @@ MARKET_FEATURE_COLUMNS = {
         "PTS_PM_PIT", "PTS_RXM_PROJ",
         "FGA_L5", "FGA_L10", "FG3A_L5", "FG3A_L10", "FTA_L10",
         "FG3_PCT_PIT", "FG3A_RATE_PIT", "FTA_RATE_PIT", "EFG_DELTA_L5",
-        "Q4_SHOT_SHARE_PIT", "KINETIC_RATIO", "FDI", "WHISTLE_MULTIPLIER",
+        "Q4_SHOT_SHARE_PIT", "WHISTLE_MULTIPLIER",
         "OPP_DEF_RATING", "OPP_PTS_ALLOWED_PG",
     ],
     "AST": _COMMON_CTX + [
         "AST_L5", "AST_L10", "AST_STD10", "AST_SEASON",
         "AST_PM_PIT", "AST_RXM_PROJ",
         "AST_SHARE_PIT", "TOV_L10", "PTS_L10", "PTS_SEASON", "FGA_L10",
-        "REB_L10", "Q4_SHOT_SHARE_PIT", "KINETIC_RATIO", "FDI",
+        "REB_L10", "Q4_SHOT_SHARE_PIT",
         "OPP_DEF_RATING", "OPP_AST_ALLOWED_PG",
     ],
     "REB": _COMMON_CTX + [
         "REB_L5", "REB_L10", "REB_STD10", "REB_SEASON",
         "REB_PM_PIT", "REB_RXM_PROJ",
         "OREB_L10", "DREB_L10", "DREB_SHARE_PIT", "REB_SHARE_PIT",
-        "PTS_L10", "FGA_L10", "KINETIC_RATIO",
+        "PTS_L10", "FGA_L10",
         "OPP_DEF_RATING", "OPP_REB_PCT", "OPP_REB_ALLOWED_PG",
     ],
     "FG3M": _COMMON_CTX + [
@@ -100,7 +103,7 @@ MARKET_FEATURE_COLUMNS = {
         "FG3M_PM_PIT", "FG3M_RXM_PROJ",
         "FG3A_L5", "FG3A_L10", "FG3_PCT_PIT", "FG3A_RATE_PIT",
         "FGA_L5", "FGA_L10", "PTS_L10", "AST_L10", "EFG_DELTA_L5",
-        "Q4_SHOT_SHARE_PIT", "FDI", "OPP_DEF_RATING", "OPP_FG3M_ALLOWED_PG",
+        "Q4_SHOT_SHARE_PIT", "OPP_DEF_RATING", "OPP_FG3M_ALLOWED_PG",
     ],
 }
 
@@ -184,12 +187,17 @@ def attach_stage1_min_features(
     y_min = pd.to_numeric(tr["MIN"], errors="coerce").fillna(0.0).values
     oof_min = np.full(len(tr), np.nan, dtype=float)
     unique_dates = np.sort(tr["GAME_DATE_DT"].dropna().unique())
-    if len(unique_dates) >= 8:
-        date_folds = np.array_split(unique_dates, 4)
-        for f_dates in date_folds:
+    if len(unique_dates) >= 10:
+        # Strictly causal expanding date folds: block k predicts only from dates < block_k_start
+        date_folds = np.array_split(unique_dates, 5)
+        for fold_idx in range(1, len(date_folds)):
+            f_dates = date_folds[fold_idx]
+            if len(f_dates) == 0:
+                continue
+            f_start = f_dates[0]
+            fit_mask = (tr["GAME_DATE_DT"] < f_start).values
             val_mask = tr["GAME_DATE_DT"].isin(f_dates).values
-            fit_mask = ~val_mask
-            if fit_mask.sum() < 100 or val_mask.sum() == 0:
+            if fit_mask.sum() < 150 or val_mask.sum() == 0:
                 continue
             d_fit = xgb.DMatrix(tr.loc[fit_mask, MIN_FEATURE_COLUMNS], label=y_min[fit_mask], feature_names=MIN_FEATURE_COLUMNS)
             d_val = xgb.DMatrix(tr.loc[val_mask, MIN_FEATURE_COLUMNS], feature_names=MIN_FEATURE_COLUMNS)
@@ -445,25 +453,14 @@ def build_training_matrix() -> pd.DataFrame:
     for stat, fallback in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75), ("FG3M", 0.95)]:
         logs[f"{stat}_STD10"] = logs[f"{stat}_STD10"].fillna(np.maximum(fallback, logs[f"{stat}_SEASON"] * 0.28))
 
-    if INTEL_PATH.exists():
-        intel = pd.read_csv(INTEL_PATH, encoding="utf-8-sig")
-        intel.columns = [str(c).strip().upper() for c in intel.columns]
-        intel["PLAYER_KEY"] = intel["PLAYER_NAME"].apply(normalize_name)
-        profile_cols = ["PLAYER_KEY", "USG_PCT_STABLE", "PACE_STABLE", "KINETIC_RATIO", "WHISTLE_MULTIPLIER"]
-        avail = [c for c in profile_cols if c in intel.columns]
-        logs = logs.merge(intel[avail].drop_duplicates("PLAYER_KEY"), on="PLAYER_KEY", how="left")
-
-    if "PIT_USG_PROXY" in logs.columns:
-        logs["USG_PCT_STABLE"] = np.where(pd.notna(logs["PIT_USG_PROXY"]), logs["PIT_USG_PROXY"], logs.get("USG_PCT_STABLE", 0.20))
-    if "PIT_PACE" in logs.columns:
-        logs["PACE_STABLE"] = np.where(pd.notna(logs["PIT_PACE"]), logs["PIT_PACE"], logs.get("PACE_STABLE", 99.0))
-    if "PIT_WHISTLE_PROXY" in logs.columns:
-        logs["WHISTLE_MULTIPLIER"] = np.where(pd.notna(logs["PIT_WHISTLE_PROXY"]), logs["PIT_WHISTLE_PROXY"], logs.get("WHISTLE_MULTIPLIER", 0.98))
-
+    # Defragment DataFrame before final PIT column inserts (zero reads from QUANTUM_STABILIZED_INTEL.csv)
     logs = logs.copy()
-    kr = pd.to_numeric(logs.get("KINETIC_RATIO", 0.85), errors="coerce").fillna(0.85)
-    usg_pit = pd.to_numeric(logs.get("USG_PCT_STABLE", 0.20), errors="coerce").fillna(0.20)
-    logs["FDI"] = np.round(kr * (1.0 - usg_pit), 3)
+    if "PIT_USG_PROXY" in logs.columns:
+        logs["USG_PCT_STABLE"] = np.where(pd.notna(logs["PIT_USG_PROXY"]), logs["PIT_USG_PROXY"], 0.20)
+    if "PIT_PACE" in logs.columns:
+        logs["PACE_STABLE"] = np.where(pd.notna(logs["PIT_PACE"]), logs["PIT_PACE"], 99.0)
+    if "PIT_WHISTLE_PROXY" in logs.columns:
+        logs["WHISTLE_MULTIPLIER"] = np.where(pd.notna(logs["PIT_WHISTLE_PROXY"]), logs["PIT_WHISTLE_PROXY"], 0.98)
 
     defaults = {
         "USG_PCT_STABLE": 0.20,
@@ -496,6 +493,95 @@ def build_training_matrix() -> pd.DataFrame:
     return trainable
 
 
+def _eval_q_over_prob(milestone: float, quantiles: list[float], q_vals: np.ndarray) -> float:
+    shifted = np.sort(np.maximum(0.0, np.asarray(q_vals, dtype=float)))
+    qs = np.asarray(quantiles, dtype=float)
+    knot_map: dict[float, float] = {}
+    for x_val, q_prob in zip(shifted, qs):
+        xk = round(float(x_val), 6)
+        knot_map[xk] = max(knot_map.get(xk, 0.0), float(q_prob))
+    ux = np.array(sorted(knot_map.keys()), dtype=float)
+    uq = np.array([knot_map[k] for k in ux], dtype=float)
+    if len(ux) < 2:
+        base_x = float(ux[0]) if len(ux) == 1 else 0.0
+        tail_q = float(uq[0]) if len(uq) == 1 else 0.50
+        if milestone <= base_x:
+            cdf_val = tail_q * math.exp(-max(0.0, base_x - milestone) / 0.75)
+        else:
+            cdf_val = 1.0 - max(0.055, (1.0 - min(0.90, tail_q)) * math.exp(-(milestone - base_x) / 0.75))
+        return float(max(0.055, min(0.945, 1.0 - max(0.0, min(1.0, cdf_val)))))
+    iqr_span = max(0.75, (ux[-1] - ux[0]) / 2.56)
+    if milestone <= ux[0]:
+        left_span = max(0.75, ux[1] - ux[0], 0.5 * iqr_span)
+        cdf_val = uq[0] * math.exp(-max(0.0, ux[0] - milestone) / left_span)
+    elif milestone >= ux[-1]:
+        right_span = max(0.75, ux[-1] - ux[-2], 0.5 * iqr_span)
+        cdf_val = 1.0 - (1.0 - uq[-1]) * math.exp(-max(0.0, milestone - ux[-1]) / right_span)
+    elif len(ux) >= 3:
+        cdf_val = float(PchipInterpolator(ux, uq, extrapolate=False)(milestone))
+    else:
+        cdf_val = float(np.interp(milestone, ux, uq))
+    return float(max(0.055, min(0.945, 1.0 - max(0.0, min(1.0, cdf_val)))))
+
+
+def fit_platt_calibration(
+    cal_df: pd.DataFrame,
+    cal_preds: np.ndarray,
+    market: str,
+    disp_scale: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Fits L2-regularized logit intercept & slope strictly on held-out cal_df across 3 shifted lines."""
+    q_mat = np.sort(np.maximum(0.0, np.asarray(cal_preds, dtype=float)), axis=1)
+    if q_mat.shape[1] == 5 and abs(disp_scale - 1.0) > 1e-6:
+        med = q_mat[:, 2:3]
+        q_mat = np.sort(np.maximum(0.0, med + disp_scale * (q_mat - med)), axis=1)
+
+    l10_arr = pd.to_numeric(cal_df[f"{market}_L10"], errors="coerce").fillna(0.0).values
+    min_l5 = pd.to_numeric(cal_df["MIN_L5"], errors="coerce").fillna(0.0).values
+    min_l10 = pd.to_numeric(cal_df["MIN_L10"], errors="coerce").fillna(0.0).values
+    y_arr = pd.to_numeric(cal_df[market], errors="coerce").fillna(0.0).values
+
+    p_list, y_list = [], []
+    min_l10_floor = 0.45 if market == "FG3M" else 1.0
+    step = 1.0 if market in ("FG3M", "AST", "REB") else 2.0
+    for i in range(len(cal_df)):
+        if max(min_l5[i], min_l10[i]) < 14.0 or l10_arr[i] < min_l10_floor:
+            continue
+        base_line = math.floor(float(l10_arr[i])) + 0.5
+        for delta in (-step, 0.0, step):
+            line = base_line + delta
+            if line < 0.5:
+                continue
+            p_raw = _eval_q_over_prob(line, QUANTILES, q_mat[i])
+            p_list.append(p_raw)
+            y_list.append(1.0 if y_arr[i] > line else 0.0)
+
+    if len(p_list) < 120:
+        return 0.0, 1.0, float("nan"), float("nan"), float("nan"), float("nan")
+
+    p_arr = np.clip(np.asarray(p_list, dtype=float), 1e-4, 1.0 - 1e-4)
+    y_bin = np.asarray(y_list, dtype=float)
+    logits = np.log(p_arr / (1.0 - p_arr))
+
+    brier_before = float(np.mean((p_arr - y_bin) ** 2))
+    ll_before = float(-np.mean(y_bin * np.log(p_arr) + (1.0 - y_bin) * np.log(1.0 - p_arr)))
+
+    def _obj(theta: np.ndarray) -> float:
+        a, b = float(theta[0]), float(theta[1])
+        z = np.clip(a + b * logits, -12.0, 12.0)
+        p_c = 1.0 / (1.0 + np.exp(-z))
+        p_c = np.clip(p_c, 1e-6, 1.0 - 1e-6)
+        bce = -float(np.mean(y_bin * np.log(p_c) + (1.0 - y_bin) * np.log(1.0 - p_c)))
+        return bce + 0.015 * (a ** 2) + 0.025 * ((b - 1.0) ** 2)
+
+    res = minimize(_obj, x0=np.array([0.0, 0.95]), method="L-BFGS-B", bounds=[(-0.30, 0.30), (0.65, 1.10)])
+    a_hat, b_hat = (float(res.x[0]), float(res.x[1])) if res.success else (0.0, 1.0)
+    p_after = np.clip(1.0 / (1.0 + np.exp(-np.clip(a_hat + b_hat * logits, -12.0, 12.0))), 1e-6, 1.0 - 1e-6)
+    brier_after = float(np.mean((p_after - y_bin) ** 2))
+    ll_after = float(-np.mean(y_bin * np.log(p_after) + (1.0 - y_bin) * np.log(1.0 - p_after)))
+    return round(a_hat, 4), round(b_hat, 4), brier_before, brier_after, ll_before, ll_after
+
+
 def _chronological_three_way_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     unique_dates = np.sort(df["GAME_DATE_DT"].dropna().unique())
     if len(unique_dates) >= 10:
@@ -519,7 +605,7 @@ def _chronological_three_way_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.D
 
 def train_quantile_models() -> None:
     print("=" * 88)
-    print("NBA LOGIC ENGINE -- TWO-STAGE MINUTES + QUANTILE XGBOOST TRAINER (V3.6)")
+    print("NBA LOGIC ENGINE -- TWO-STAGE MINUTES + QUANTILE XGBOOST TRAINER (V3.7 LEAK-FREE)")
     print("=" * 88)
 
     if not XGB_AVAILABLE:
@@ -583,21 +669,29 @@ def train_quantile_models() -> None:
         cal_preds = np.sort(np.maximum(0.0, raw_cal_preds), axis=1)
         q_mid = len(QUANTILES) // 2
         mae_q50 = float(np.mean(np.abs(y_cal.values - cal_preds[:, q_mid])))
+        zero_lo_frac = float(np.mean(cal_preds[:, 0] <= 1e-6))
         cov_80 = float(np.mean((y_cal.values >= cal_preds[:, 0]) & (y_cal.values <= cal_preds[:, -1])))
+        cov_hi = float(np.mean(y_cal.values <= cal_preds[:, -1]))
 
         target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
+        target_hi = min(0.97, 0.90 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
         disp_scale = 1.0
         cal_cov = cov_80
-        if cov_80 < target_cov:
+        if (cov_80 < target_cov) or (zero_lo_frac > 0.25 and cov_hi < target_hi):
             q_med_arr = cal_preds[:, q_mid]
             for s in np.linspace(1.00, 1.40, 81):
                 q_lo = np.maximum(0.0, q_med_arr + s * (cal_preds[:, 0] - q_med_arr))
                 q_hi = np.maximum(0.0, q_med_arr + s * (cal_preds[:, -1] - q_med_arr))
                 c_s = float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi)))
+                c_hi = float(np.mean(y_cal.values <= q_hi))
                 disp_scale = float(s)
                 cal_cov = c_s
-                if c_s >= target_cov:
+                ok_both = c_s >= target_cov
+                ok_hi = (zero_lo_frac <= 0.25) or (c_hi >= target_hi)
+                if ok_both and ok_hi:
                     break
+
+        cal_a, cal_b, b_pre, b_post, ll_pre, ll_post = fit_platt_calibration(cal_split, cal_preds, market, disp_scale)
 
         best_iter = getattr(es_bst, "best_iteration", 349)
         best_rounds = max(25, int(best_iter) + 1)
@@ -619,15 +713,22 @@ def train_quantile_models() -> None:
             "val_interval_coverage": round(cov_80, 3),
             "dispersion_scale": round(disp_scale, 3),
             "val_calibrated_coverage": round(cal_cov, 3),
+            "logit_intercept": cal_a,
+            "logit_slope": cal_b,
+            "cal_brier_before": round(b_pre, 4) if math.isfinite(b_pre) else None,
+            "cal_brier_after": round(b_post, 4) if math.isfinite(b_post) else None,
+            "cal_logloss_before": round(ll_pre, 4) if math.isfinite(ll_pre) else None,
+            "cal_logloss_after": round(ll_post, 4) if math.isfinite(ll_post) else None,
         }
         print(
             f"[+] {market} ({len(m_feats)}f): Rounds={best_rounds} | Cal MAE={mae_q50:.3f} | "
-            f"Cov={cov_80:.1%}->{cal_cov:.1%} (scale={disp_scale:.3f}) | Top5: {top5_str}"
+            f"Cov={cov_80:.1%}->{cal_cov:.1%} (scale={disp_scale:.3f}) | "
+            f"Platt=({cal_a:+.3f},{cal_b:.3f}) Brier {b_pre:.4f}->{b_post:.4f} | Top5: {top5_str}"
         )
 
     manifest = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "model_type": "xgb_quantile_v3_6",
+        "model_type": "xgb_quantile_v3_7",
         "quantiles": QUANTILES,
         "features": FEATURE_COLUMNS,
         "min_features": MIN_FEATURE_COLUMNS,
@@ -635,7 +736,7 @@ def train_quantile_models() -> None:
         "validation_metrics": metrics_summary,
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[+] Wrote V3.6 two-stage contract ({len(FEATURE_COLUMNS)} superset + MIN brain) -> {MANIFEST_PATH}")
+    print(f"[+] Wrote V3.7 leak-free contract ({len(FEATURE_COLUMNS)} superset + MIN brain + Platt) -> {MANIFEST_PATH}")
     print("=" * 88)
 
 

@@ -28,7 +28,7 @@ SPORT_KEY = "basketball_nba"
 DEFAULT_MARKETS = ["player_points", "player_rebounds", "player_assists", "player_threes"]
 DEFAULT_BOOKS = [
     "betmgm", "draftkings", "fanduel", "betrivers", "espnbet",
-    "bovada", "betonlineag", "pinnacle", "novig", "prophetx",
+    "williamhill_us", "bovada", "betonlineag", "pinnacle", "novig", "prophetx",
 ]
 PLAYABLE_SECONDARY_BOOKS = {
     "draftkings", "fanduel", "betrivers", "espnbet",

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 import xgboost as xgb
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -25,11 +26,14 @@ from process.train_prop_models import (
     QUANTILES,
     attach_stage1_min_features,
     build_training_matrix,
+    fit_platt_calibration,
     normalize_name,
 )
 from Scripts.run_daily_apex_ev import (
     MARKET_MODEL_WEIGHTS,
+    MAX_SHOCK_LOGIT_DIV,
     american_to_decimal,
+    apply_logit_calibration,
     compute_novig_probs,
     interp_quantile_over_prob,
     log_odds_pool,
@@ -106,22 +110,28 @@ def _fit_v36_fold(prior_df: pd.DataFrame, eval_df: pd.DataFrame):
             axis=1,
         )
         q_mid = len(QUANTILES) // 2
+        zero_lo_frac = float(np.mean(cal_preds[:, 0] <= 1e-6))
         cov_80 = float(np.mean((y_cal.values >= cal_preds[:, 0]) & (y_cal.values <= cal_preds[:, -1])))
+        cov_hi = float(np.mean(y_cal.values <= cal_preds[:, -1]))
         target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
+        target_hi = min(0.97, 0.90 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
         disp_scale = 1.0
-        if cov_80 < target_cov:
+        if (cov_80 < target_cov) or (zero_lo_frac > 0.25 and cov_hi < target_hi):
             q_med = cal_preds[:, q_mid]
             for s in np.linspace(1.00, 1.40, 81):
                 q_lo = np.maximum(0.0, q_med + s * (cal_preds[:, 0] - q_med))
                 q_hi = np.maximum(0.0, q_med + s * (cal_preds[:, -1] - q_med))
                 disp_scale = float(s)
-                if float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi))) >= target_cov:
+                ok_both = float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi))) >= target_cov
+                ok_hi = (zero_lo_frac <= 0.25) or (float(np.mean(y_cal.values <= q_hi)) >= target_hi)
+                if ok_both and ok_hi:
                     break
 
+        cal_a, cal_b, *_ = fit_platt_calibration(cal, cal_preds, market, disp_scale)
         best_rounds = max(25, int(getattr(es_bst, "best_iteration", 299)) + 1)
         dall = xgb.QuantileDMatrix(prior_full[m_feats], y_all)
         final_bst = xgb.train(params, dall, num_boost_round=best_rounds, verbose_eval=False)
-        models[market] = (final_bst, disp_scale, m_feats)
+        models[market] = (final_bst, disp_scale, m_feats, cal_a, cal_b)
 
     return models, eval_enr
 
@@ -139,7 +149,7 @@ def _predict_q_matrix(bst, df_eval: pd.DataFrame, m_feats: list[str], disp_scale
 
 def run_walkforward_ou(df: pd.DataFrame, block_days: int = 5, start_frac: float = 0.55) -> pd.DataFrame:
     print("=" * 94)
-    print("TEST A: EXPANDING-WINDOW WALK-FORWARD OVER/UNDER ACCURACY AUDIT (V3.6 TWO-STAGE MIN_HAT)")
+    print("TEST A: EXPANDING-WINDOW WALK-FORWARD OVER/UNDER ACCURACY AUDIT (V3.7 LEAK-FREE + OOS PLATT)")
     print("=" * 94)
 
     all_dates = sorted(df["GAME_DATE_ISO"].dropna().unique())
@@ -162,7 +172,7 @@ def run_walkforward_ou(df: pd.DataFrame, block_days: int = 5, start_frac: float 
             continue
 
         for market in ["PTS", "AST", "REB", "FG3M"]:
-            bst, disp_scale, m_feats = models[market]
+            bst, disp_scale, m_feats, cal_a, cal_b = models[market]
             q_mat = _predict_q_matrix(bst, test_df, m_feats, disp_scale)
             mean_arr = np.maximum(0.1, q_mat @ np.array([0.13, 0.215, 0.25, 0.235, 0.17]))
             l10_arr = test_df[f"{market}_L10"].values
@@ -176,7 +186,9 @@ def run_walkforward_ou(df: pd.DataFrame, block_days: int = 5, start_frac: float 
                     continue
                 line = math.floor(l10_val) + 0.5
                 q_vec = q_mat[i].tolist()
-                p_over = interp_quantile_over_prob(line, QUANTILES, q_vec, scale_mult=1.0)
+                p_raw_o = interp_quantile_over_prob(line, QUANTILES, q_vec, scale_mult=1.0)
+                p_rc = max(1e-4, min(1.0 - 1e-4, p_raw_o))
+                p_over = 1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, cal_a + cal_b * math.log(p_rc / (1.0 - p_rc))))))
                 act_over = 1.0 if act_arr[i] > line else 0.0
                 side = "OVER" if p_over >= 0.50 else "UNDER"
                 p_pick = p_over if side == "OVER" else (1.0 - p_over)
@@ -212,7 +224,7 @@ def run_walkforward_ou(df: pd.DataFrame, block_days: int = 5, start_frac: float 
         f"| Overall O/U Acc: {res['Won'].mean():.2%} | Brier: {res['Brier'].mean():.4f} | LogLoss: {res['LogLoss'].mean():.4f}"
     )
 
-    print("\n--- Out-of-Sample Accuracy & Brier by Market (V3.6) ---")
+    print("\n--- Out-of-Sample Accuracy & Brier by Market (V3.7) ---")
     mkt = res.groupby("Market").agg(
         n=("Won", "count"),
         ou_acc=("Won", "mean"),
@@ -225,13 +237,13 @@ def run_walkforward_ou(df: pd.DataFrame, block_days: int = 5, start_frac: float 
     SIM_DIR.mkdir(parents=True, exist_ok=True)
     out_csv = SIM_DIR / "WALKFORWARD_OU_REPORT.csv"
     res.to_csv(out_csv, index=False, encoding="utf-8-sig")
-    print(f"\n[+] Saved V3.6 walk-forward dataset -> {out_csv}")
+    print(f"\n[+] Saved V3.7 walk-forward dataset -> {out_csv}")
     return res
 
 
 def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
     print("\n" + "=" * 94)
-    print("TEST B: LEAK-FREE V3.6 REPLAY AGAINST ARCHIVED REAL SPORTSBOOK LINES (market_odds_history.csv)")
+    print("TEST B: LEAK-FREE V3.7 REPLAY AGAINST ARCHIVED REAL SPORTSBOOK LINES (market_odds_history.csv)")
     print("=" * 94)
     if not HIST_FILE.exists():
         print("[!] Missing Logs/History/market_odds_history.csv")
@@ -282,13 +294,15 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
             if mkt not in models or pk not in day_lookup:
                 continue
             prow = day_lookup[pk]
-            bst, d_scale, m_feats = models[mkt]
+            bst, d_scale, m_feats, cal_a, cal_b = models[mkt]
             q_mat = _predict_q_matrix(bst, pd.DataFrame([prow]), m_feats, d_scale)
             q_vec = q_mat[0].tolist()
             mean_val = max(0.1, float(np.dot(q_vec, [0.13, 0.215, 0.25, 0.235, 0.17])))
             std_floor = 0.65 if mkt == "FG3M" else 1.50
             q_std = max(0.65, (q_vec[-1] - q_vec[0]) / 2.56)
             std_val = max(std_floor, 0.60 * q_std + 0.40 * float(prow[f"{mkt}_STD10"]))
+            _cons_raw = pd.to_numeric(hrow.get("Consensus_Books"), errors="coerce")
+            cons_n = int(_cons_raw) if pd.notna(_cons_raw) else 0
 
             cands = [
                 ("betmgm", hrow.get("BetMGM_Milestone"), hrow.get("BetMGM_Odds"), hrow.get("BetMGM_Under_Odds")),
@@ -304,14 +318,31 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                 if not two_way or fo is None or fu is None or vo is None or vu is None:
                     continue
                 raw_o = interp_quantile_over_prob(ms, QUANTILES, q_vec, scale_mult=1.0)
+                raw_cal_o = apply_logit_calibration(raw_o, cal_a, cal_b)
                 c_ms = pd.to_numeric(hrow.get("Consensus_Milestone"), errors="coerce")
                 c_p = pd.to_numeric(hrow.get("Consensus_NoVig_Over"), errors="coerce")
-                prior_o = float(c_p) if (pd.notna(c_ms) and pd.notna(c_p) and abs(float(c_ms) - ms) < 1e-6) else fo
-                cal_o = log_odds_pool(raw_o, prior_o, weight_model=MARKET_MODEL_WEIGHTS.get(mkt, 0.18))
+                if pd.notna(c_ms) and pd.notna(c_p) and 0.01 <= float(c_p) <= 0.99:
+                    ms_diff = float(c_ms) - ms
+                    if abs(ms_diff) < 1e-6:
+                        prior_o = float(c_p)
+                    elif abs(ms_diff) <= 1.0 and cons_n >= 3:
+                        z_c = float(norm.ppf(max(1e-4, min(1.0 - 1e-4, float(c_p)))))
+                        cons_sh = float(norm.cdf(z_c + (ms_diff / max(0.65, std_val))))
+                        prior_o = log_odds_pool(cons_sh, fo, weight_model=0.50)
+                    else:
+                        prior_o = fo
+                else:
+                    prior_o = fo
+                p_rc_c = max(1e-4, min(1.0 - 1e-4, raw_cal_o))
+                p_pr_c = max(1e-4, min(1.0 - 1e-4, prior_o))
+                logit_div = abs(math.log(p_rc_c / (1.0 - p_rc_c)) - math.log(p_pr_c / (1.0 - p_pr_c)))
+                w_eff = round(MARKET_MODEL_WEIGHTS.get(mkt, 0.16) * (1.12 if cons_n < 4 else 1.00), 4)
+                cal_o = log_odds_pool(raw_cal_o, prior_o, weight_model=w_eff)
                 for side_lbl, p_mod, p_nv, am_raw in [("OVER", cal_o, fo, o_raw), ("UNDER", 1.0 - cal_o, fu, u_raw)]:
                     am = int(float(am_raw))
-                    raw_side_p = raw_o if side_lbl == "OVER" else (1.0 - raw_o)
-                    perf_z = ((mean_val - ms) if side_lbl == "OVER" else (ms - mean_val)) / max(0.5, std_val)
+                    raw_side_p = raw_cal_o if side_lbl == "OVER" else (1.0 - raw_cal_o)
+                    prior_side_p = prior_o if side_lbl == "OVER" else (1.0 - prior_o)
+                    perf_z = float(norm.ppf(max(0.01, min(0.99, raw_side_p))))
                     offer = {
                         "Side": side_lbl,
                         "Book": bname,
@@ -320,7 +351,9 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                         "Raw_Prob": raw_side_p,
                         "Perf_Z": perf_z,
                         "Model_Prob": p_mod,
+                        "Prior_Prob": prior_side_p,
                         "NoVig_Prob": p_nv,
+                        "Logit_Div": logit_div,
                         "EV_Edge": p_mod - p_nv,
                         "EV_Return": p_mod * american_to_decimal(am) - 1.0,
                     }
@@ -338,12 +371,15 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
             role_ok = (max(min_l5, min_l10) >= 16.0) and ((min_l10 >= 18.0) if mkt == "REB" else (usg >= 0.15))
             shock_z = (best["Milestone"] - mean_val) / max(1.0, std_val)
             shock_ratio = best["Milestone"] / max(0.5, mean_val)
-            shock_ok = not (
-                best["Side"] == "UNDER"
-                and ((shock_ratio >= 1.15 and shock_z >= 0.85) or (min_l10 < 20.0 and shock_z > 1.25))
+            shock_ok = (
+                best.get("Logit_Div", 0.0) <= MAX_SHOCK_LOGIT_DIV
+                and not (
+                    best["Side"] == "UNDER"
+                    and ((shock_ratio >= 1.15 and shock_z >= 0.85) or (min_l10 < 20.0 and shock_z > 1.25))
+                )
             )
             perf_aligned = (best["Raw_Prob"] >= 0.52) and (best["Perf_Z"] >= 0.10)
-            under_mkt_aligned = (best["Side"] != "UNDER") or (best["NoVig_Prob"] >= 0.50)
+            under_mkt_aligned = (best["Side"] != "UNDER") or (min(best["Prior_Prob"], best["NoVig_Prob"]) >= 0.500)
             is_buy = (
                 perf_aligned
                 and under_mkt_aligned
@@ -389,12 +425,12 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
     bss = 1.0 - (mb / kb) if kb > 0 else float("nan")
     print(f"[+] Replayed {len(rdf):,} real sportsbook lines across {rdf['Game_Date'].nunique()} dates ({', '.join(avail_dates)})")
     print(
-        f"    V3.6 All-Lines Brier: {mb:.4f} (Mkt: {kb:.4f} | BSS: {bss:+.4f}) | "
+        f"    V3.7 All-Lines Brier: {mb:.4f} (Mkt: {kb:.4f} | BSS: {bss:+.4f}) | "
         f"LogLoss: {rdf['LogLoss'].mean():.4f} (Mkt: {rdf['Mkt_LogLoss'].mean():.4f})"
     )
     mt = rdf.groupby("Market").agg(lines=("Won", "count"), model_brier=("Brier", "mean"), mkt_brier=("Mkt_Brier", "mean"))
     mt["bss"] = 1.0 - (mt["model_brier"] / mt["mkt_brier"])
-    print("\n--- Real-Line Replay Skill by Market (V3.6 Strictly Out-of-Sample) ---")
+    print("\n--- Real-Line Replay Skill by Market (V3.7 Strictly Out-of-Sample) ---")
     print(mt.round(4).to_string())
 
     buys = rdf[rdf["Is_BUY"] == 1]
@@ -403,11 +439,11 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
         b_kb = float(buys["Mkt_Brier"].mean())
         b_bss = 1.0 - (b_mb / b_kb) if b_kb > 0 else float("nan")
         print(
-            f"\n    V3.6 Replay BUY Picks: {int(buys['Won'].sum())}/{len(buys)} ({buys['Won'].mean():.1%}) | "
+            f"\n    V3.7 Replay BUY Picks: {int(buys['Won'].sum())}/{len(buys)} ({buys['Won'].mean():.1%}) | "
             f"BUY Brier: {b_mb:.4f} (Mkt: {b_kb:.4f}, BSS: {b_bss:+.4f}) | "
             f"Flat 1u PnL: {buys['PnL_1u'].sum():+.2f}u (ROI: {buys['PnL_1u'].mean():.1%})"
         )
-        print("\n    --- V3.6 Replay BUY Ticket Inspection ---")
+        print("\n    --- V3.7 Replay BUY Ticket Inspection ---")
         disp_cols = ["Game_Date", "Player", "Market", "Side", "MIN_HAT", "Milestone", "Actual", "Model_Prob", "NoVig_Prob", "Won", "PnL_1u"]
         print(buys[disp_cols].round(4).to_string(index=False))
     print("=" * 94)
