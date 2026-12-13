@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-NBA LOGIC ENGINE — FULL-LEAGUE GAME LOGS & TEAM ADVANCED STATS HARVESTER (V2.0)
+NBA LOGIC ENGINE — FULL-LEAGUE GAME LOGS & TEAM ADVANCED STATS HARVESTER (V2.1)
 Outputs:
   - Logs/League_Advanced_Stats.csv  (30 teams, Advanced ratings + TEAM_ABBREVIATION)
   - Logs/Forensic_Game_Logs.csv     (All 2026-27 Regular Season player-game rows)
@@ -10,7 +10,9 @@ import argparse
 import re
 import time
 import unicodedata
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from nba_api.stats.endpoints import leaguedashteamstats, leaguegamelog
@@ -27,6 +29,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 LOGS_DIR = BASE_DIR / "Logs"
 GAME_LOGS_FILE = LOGS_DIR / "Forensic_Game_Logs.csv"
 STATS_FILE = LOGS_DIR / "League_Advanced_Stats.csv"
+ET_TZ = ZoneInfo("America/New_York")
 
 
 def configure_hardened_session() -> None:
@@ -95,11 +98,9 @@ def harvest_team_advanced_stats(season: str, season_type: str) -> pd.DataFrame:
         ).get_data_frames()[0],
     )
 
-    # Map TEAM_ID -> TEAM_ABBREVIATION offline so downstream ML joins cleanly
     id_to_abbr = {int(t["id"]): str(t["abbreviation"]).upper() for t in nba_static_teams.get_teams()}
     df["TEAM_ABBREVIATION"] = pd.to_numeric(df["TEAM_ID"], errors="coerce").map(id_to_abbr).fillna("UNK")
 
-    # Place TEAM_ABBREVIATION right next to TEAM_NAME
     cols = df.columns.tolist()
     cols.remove("TEAM_ABBREVIATION")
     insert_idx = cols.index("TEAM_NAME") + 1 if "TEAM_NAME" in cols else 1
@@ -107,12 +108,19 @@ def harvest_team_advanced_stats(season: str, season_type: str) -> pd.DataFrame:
     return df[cols]
 
 
-def _extract_player_logs_df(season: str, season_type: str) -> pd.DataFrame:
+def _extract_player_logs_df(
+    season: str,
+    season_type: str,
+    date_from: str = "",
+    date_to: str = "",
+) -> pd.DataFrame:
     ep = leaguegamelog.LeagueGameLog(
         season=season,
         season_type_all_star=season_type,
         player_or_team_abbreviation="P",
         league_id="00",
+        date_from_nullable=date_from,
+        date_to_nullable=date_to,
         timeout=60,
     )
     try:
@@ -126,13 +134,8 @@ def _extract_player_logs_df(season: str, season_type: str) -> pd.DataFrame:
         raise KeyError(f"Unexpected payload keys: {list(raw.keys())}")
 
 
-def harvest_player_game_logs(season: str, season_type: str) -> pd.DataFrame:
-    df = fetch_with_retry(
-        f"LeagueGameLog ({season} {season_type} Full League Players)",
-        lambda: _extract_player_logs_df(season, season_type),
-    )
-
-    # Preserve leading zeros on 10-digit NBA Game IDs
+def _clean_logs_df(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
     df["GAME_ID"] = df["GAME_ID"].astype(str).str.strip().str.zfill(10)
     df["GAME_DATE"] = pd.to_datetime(df["GAME_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
     df["PLAYER_NAME_CLEAN"] = df["PLAYER_NAME"].apply(normalize_name_ascii)
@@ -147,10 +150,57 @@ def harvest_player_game_logs(season: str, season_type: str) -> pd.DataFrame:
     return df
 
 
+def harvest_player_game_logs(
+    season: str,
+    season_type: str,
+    full_refresh: bool = False,
+    overlap_days: int = 1,
+) -> tuple[pd.DataFrame, int]:
+    existing_df = pd.DataFrame()
+    if not full_refresh and GAME_LOGS_FILE.exists():
+        existing_df = pd.read_csv(GAME_LOGS_FILE, dtype={"GAME_ID": str})
+        if not existing_df.empty and "GAME_DATE" in existing_df.columns:
+            existing_df["GAME_ID"] = existing_df["GAME_ID"].astype(str).str.strip().str.zfill(10)
+            existing_df["GAME_DATE"] = pd.to_datetime(existing_df["GAME_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
+            max_existing_str = existing_df["GAME_DATE"].dropna().max()
+            if pd.notna(max_existing_str):
+                start_dt = datetime.strptime(str(max_existing_str), "%Y-%m-%d") - timedelta(days=max(0, overlap_days))
+                end_dt = datetime.now(ET_TZ)
+                date_from = start_dt.strftime("%m/%d/%Y")
+                date_to = end_dt.strftime("%m/%d/%Y")
+                label = f"LeagueGameLog ({season} {season_type} Incremental {date_from}..{date_to})"
+                try:
+                    fetched = fetch_with_retry(
+                        label,
+                        lambda: _extract_player_logs_df(season, season_type, date_from=date_from, date_to=date_to),
+                    )
+                except RuntimeError as exc:
+                    print(f"[!] Incremental pull empty ({exc}); preserving existing {len(existing_df):,} rows.")
+                    return existing_df, 0
+                new_clean = _clean_logs_df(fetched)
+                before_keys = set(zip(existing_df["GAME_ID"], existing_df["PLAYER_ID"].astype(str)))
+                merged = pd.concat([existing_df, new_clean], ignore_index=True)
+                merged = merged.drop_duplicates(subset=["GAME_ID", "PLAYER_ID"], keep="last").sort_values(
+                    by=["GAME_DATE", "GAME_ID", "PLAYER_ID"], ascending=[True, True, True]
+                )
+                after_keys = set(zip(merged["GAME_ID"], merged["PLAYER_ID"].astype(str)))
+                appended_count = len(after_keys - before_keys)
+                return merged, appended_count
+
+    fetched_full = fetch_with_retry(
+        f"LeagueGameLog ({season} {season_type} Full League Players)",
+        lambda: _extract_player_logs_df(season, season_type),
+    )
+    clean_full = _clean_logs_df(fetched_full)
+    return clean_full, len(clean_full)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Harvest full-league NBA team advanced stats and player game logs.")
     parser.add_argument("--season", type=str, default="2026-27", help="NBA season string (default: 2026-27).")
     parser.add_argument("--season-type", type=str, default="Regular Season", help="Season type (default: Regular Season).")
+    parser.add_argument("--full-refresh", action="store_true", help="Force full-season pull instead of incremental append.")
+    parser.add_argument("--overlap-days", type=int, default=1, help="Days to overlap before latest stored game date (default: 1).")
     args = parser.parse_args()
 
     print("=" * 78)
@@ -160,21 +210,27 @@ def main() -> None:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     configure_hardened_session()
 
-    # 1. Team Advanced Stats (30 rows)
     team_df = harvest_team_advanced_stats(args.season, args.season_type)
     team_df.to_csv(STATS_FILE, index=False, encoding="utf-8-sig")
     print(f"[+] Wrote {len(team_df)} team records -> {STATS_FILE}")
 
-    time.sleep(2.0)
+    time.sleep(1.5)
 
-    # 2. Full-League Player Game Logs
-    logs_df = harvest_player_game_logs(args.season, args.season_type)
+    logs_df, appended_count = harvest_player_game_logs(
+        args.season,
+        args.season_type,
+        full_refresh=args.full_refresh,
+        overlap_days=args.overlap_days,
+    )
     logs_df.to_csv(GAME_LOGS_FILE, index=False, encoding="utf-8-sig")
     min_dt = logs_df["GAME_DATE"].dropna().min()
     max_dt = logs_df["GAME_DATE"].dropna().max()
     n_players = logs_df["PLAYER_ID"].nunique()
     n_games = logs_df["GAME_ID"].nunique()
-    print(f"[+] Wrote {len(logs_df):,} player-game rows ({n_players} players, {n_games} games) -> {GAME_LOGS_FILE}")
+    print(
+        f"[+] Wrote {len(logs_df):,} player-game rows (+{appended_count} new unique keys; "
+        f"{n_players} players, {n_games} games) -> {GAME_LOGS_FILE}"
+    )
     print(f"[+] Date Coverage: {min_dt} to {max_dt}")
     print("=" * 78)
 

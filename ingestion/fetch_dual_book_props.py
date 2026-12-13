@@ -19,6 +19,7 @@ import requests
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_PATH = BASE_DIR / "Prop Master" / "hybrid_prop_master.csv"
+PLAYABLE_BOARD_PATH = BASE_DIR / "Prop Master" / "playable_book_board.csv"
 META_FILE = BASE_DIR / "Logs" / "MASTER_GAME_METADATA.csv"
 INTEL_FILE = BASE_DIR / "Logs" / "QUANTUM_STABILIZED_INTEL.csv"
 
@@ -98,7 +99,7 @@ def load_nba_whitelist() -> set[str]:
             df_intel = pd.read_csv(INTEL_FILE, encoding="utf-8-sig")
             df_intel.columns = [c.strip().upper() for c in df_intel.columns]
             name_col = next((c for c in ["PLAYER_NAME", "PLAYER", "NAME"] if c in df_intel.columns), "PLAYER_NAME")
-            whitelist = {normalize_name(n) for n in df_intel[name_col].dropna()}
+            whitelist = {re.sub(r"[^A-Z0-9]+", "", normalize_name(n)) for n in df_intel[name_col].dropna()}
             whitelist.discard("")
             print(f"[+] Loaded {len(whitelist)} NBA players into whitelist from {INTEL_FILE.name}.")
             return whitelist
@@ -140,17 +141,19 @@ def fetch_slate_game_lines(session: requests.Session, bookmakers: list[str]) -> 
     for ev in resp.json():
         eid = ev.get("id", "")
         home_team = ev.get("home_team", "")
-        spread_val, total_val = None, None
+        spread_vals, total_vals = [], []
         for bm in ev.get("bookmakers", []):
             for mkt in bm.get("markets", []):
-                if mkt.get("key") == "spreads" and spread_val is None:
+                if mkt.get("key") == "spreads":
                     for out in mkt.get("outcomes", []):
                         if out.get("name") == home_team and out.get("point") is not None:
-                            spread_val = float(out["point"])
-                elif mkt.get("key") == "totals" and total_val is None:
+                            spread_vals.append(float(out["point"]))
+                elif mkt.get("key") == "totals":
                     for out in mkt.get("outcomes", []):
                         if out.get("name") == "Over" and out.get("point") is not None:
-                            total_val = float(out["point"])
+                            total_vals.append(float(out["point"]))
+        spread_val = round(float(pd.Series(spread_vals).median()), 2) if spread_vals else None
+        total_val = round(float(pd.Series(total_vals).median()), 2) if total_vals else None
         game_lines[eid] = {"Spread_Home": spread_val, "Game_Total": total_val}
     return game_lines
 
@@ -344,7 +347,7 @@ def generate_dual_book_slate(
                             player_name = normalize_name(outcome_name)
                             side = "OVER"
 
-                        if not player_name or (nba_whitelist and player_name not in nba_whitelist):
+                        if not player_name or (nba_whitelist and re.sub(r"[^A-Z0-9]+", "", player_name) not in nba_whitelist):
                             continue
 
                         point = outcome.get("point", "")
@@ -373,26 +376,41 @@ def generate_dual_book_slate(
                                 "_offers": {},
                             }
 
-                        offers = merged_props[row_key]["_offers"]
-                        if book_key not in offers:
-                            offers[book_key] = {"point": float(point), "over": "", "under": ""}
-                            book_line_counts[book_key] = book_line_counts.get(book_key, 0) + 1
-
-                        if float(offers[book_key]["point"]) == float(point):
-                            if side == "OVER":
-                                offers[book_key]["over"] = price
-                            elif side == "UNDER":
-                                offers[book_key]["under"] = price
+                        offers_by_pt = merged_props[row_key]["_offers"].setdefault(book_key, {})
+                        pt_f = float(point)
+                        if pt_f not in offers_by_pt:
+                            if not offers_by_pt:
+                                book_line_counts[book_key] = book_line_counts.get(book_key, 0) + 1
+                            offers_by_pt[pt_f] = {"point": pt_f, "over": "", "under": ""}
+                        if side == "OVER":
+                            offers_by_pt[pt_f]["over"] = price
+                        elif side == "UNDER":
+                            offers_by_pt[pt_f]["under"] = price
 
     print(f"[*] Processed {games_processed} NBA games scheduled for {op_date}.")
 
     if merged_props:
         final_rows = []
+        playable_board_rows = []
         playable_secondary = [b for b in bookmakers if b in PLAYABLE_SECONDARY_BOOKS]
+        all_playable_books = ["betmgm"] + playable_secondary
         fallback_secondary = [b for b in bookmakers if b != "betmgm" and b not in PLAYABLE_SECONDARY_BOOKS]
 
+        def _pick_main_point(pt_map: dict[float, dict]) -> dict:
+            if not pt_map:
+                return {}
+            def _bal_key(off: dict) -> tuple[int, float, float]:
+                po = _imp_prob(off.get("over", ""))
+                pu = _imp_prob(off.get("under", ""))
+                is_2w = 1 if (po is not None and pu is not None) else 0
+                imbalance = -abs(po - pu) if is_2w else -9.0
+                over_p = float(off["over"]) if po is not None else -9999.0
+                return (is_2w, round(imbalance, 5), over_p)
+            return max(pt_map.values(), key=_bal_key)
+
         for rec in merged_props.values():
-            offers = rec.pop("_offers")
+            raw_offers = rec.pop("_offers")
+            offers = {bk: _pick_main_point(pt_map) for bk, pt_map in raw_offers.items()}
             mgm = offers.get("betmgm", {})
 
             # Strictly restrict Book2 to playable US retail sportsbooks; sharp/exchange feeds stay consensus-only
@@ -438,9 +456,32 @@ def generate_dual_book_slate(
             rec["Consensus_Books"] = cons_books
             final_rows.append(rec)
 
+            for pb_key in all_playable_books:
+                off = offers.get(pb_key)
+                if off and off.get("point", "") != "" and off.get("over", "") != "":
+                    playable_board_rows.append({
+                        "Game_Date": rec["Game_Date"],
+                        "Matchup": rec["Matchup"],
+                        "Commence_Time_UTC": rec["Commence_Time_UTC"],
+                        "Is_Live": rec["Is_Live"],
+                        "Player": rec["Player"],
+                        "Prop Type": rec["Prop Type"],
+                        "Book": pb_key,
+                        "Milestone": off.get("point", ""),
+                        "Over_Odds": off.get("over", ""),
+                        "Under_Odds": off.get("under", ""),
+                        "Consensus_Milestone": cons_pt,
+                        "Consensus_NoVig_Over": cons_novig,
+                        "Consensus_Books": cons_books,
+                    })
+
         df = pd.DataFrame(final_rows).sort_values(by=["Matchup", "Player", "Prop Type"])
         OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(OUTPUT_PATH, index=False, encoding="utf-8-sig")
+        if playable_board_rows:
+            pb_df = pd.DataFrame(playable_board_rows).sort_values(by=["Matchup", "Player", "Prop Type", "Book"])
+            pb_df.to_csv(PLAYABLE_BOARD_PATH, index=False, encoding="utf-8-sig")
+            print(f"[+] Wrote {len(pb_df)} multi-book playable offers ({pb_df['Book'].nunique()} books) -> {PLAYABLE_BOARD_PATH}")
 
         counts_str = " | ".join(f"{k}: {v} lines" for k, v in book_line_counts.items())
         print(f"\n[+] Success! Wrote {len(df)} merged player prop lines.")

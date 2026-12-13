@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from nba_api.stats.static import teams as nba_static_teams
+from scipy.interpolate import PchipInterpolator
 from scipy.optimize import brentq
 from scipy.stats import nbinom, poisson, skewnorm
 
@@ -36,13 +37,17 @@ except ImportError:
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 PROPS_PATH = BASE_DIR / "Prop Master" / "hybrid_prop_master.csv"
+PLAYABLE_BOARD_PATH = BASE_DIR / "Prop Master" / "playable_book_board.csv"
+MANUAL_PROPS_PATH = BASE_DIR / "Prop Master" / "manual_prop_master_backup.csv"
 INTEL_PATH = BASE_DIR / "Logs" / "QUANTUM_STABILIZED_INTEL.csv"
 TEAM_STATS_PATH = BASE_DIR / "Logs" / "League_Advanced_Stats.csv"
+OPP_ALLOW_PATH = BASE_DIR / "Logs" / "Team_Opponent_Allowances.csv"
 INJURY_PATH = BASE_DIR / "Logs" / "Injury_report.csv"
 REFEREE_PATH = BASE_DIR / "Logs" / "Referee_Tracker_V2.csv"
 MANIFEST_PATH = BASE_DIR / "Models" / "model_feature_manifest.json"
 SIM_DIR = BASE_DIR / "Logs" / "Simulations"
 
+MIN_BRAIN_PATH = BASE_DIR / "Models" / "omega_actual_min_brain.json"
 BRAIN_PATHS = {
     "PTS": BASE_DIR / "Models" / "omega_actual_pts_brain.json",
     "AST": BASE_DIR / "Models" / "omega_actual_ast_brain.json",
@@ -53,8 +58,8 @@ BRAIN_PATHS = {
 MARKET_MODEL_WEIGHTS = {
     "PTS": 0.22,
     "REB": 0.22,
-    "AST": 0.20,
-    "FG3M": 0.16,
+    "AST": 0.12,
+    "FG3M": 0.18,
 }
 
 NEUTRAL_SITE_GAMES: set[tuple[str, frozenset[str]]] = {
@@ -99,13 +104,13 @@ def build_team_name_lookup() -> dict[str, str]:
 
 
 def normalize_market(raw_prop_type: str, include_alternates: bool = False) -> str | None:
-    m = str(raw_prop_type).upper().strip()
+    m = re.sub(r"[\s\-]+", "_", str(raw_prop_type).upper().strip())
     if "ALTERNATE" in m:
         if not include_alternates:
             return None
-        m = m.replace("_ALTERNATE", "")
-    if "_" in m:
-        return None
+        m = m.replace("_ALTERNATE", "").replace("ALTERNATE_", "")
+    if m.startswith("PLAYER_"):
+        m = m[len("PLAYER_"):]
     mapping = {
         "POINTS": "PTS",
         "PTS": "PTS",
@@ -114,10 +119,27 @@ def normalize_market(raw_prop_type: str, include_alternates: bool = False) -> st
         "REBOUNDS": "REB",
         "REB": "REB",
         "THREES": "FG3M",
+        "THREES_MADE": "FG3M",
+        "THREE_POINTERS": "FG3M",
+        "THREE_POINTERS_MADE": "FG3M",
+        "3_POINTERS": "FG3M",
+        "3_POINTERS_MADE": "FG3M",
         "3P_MADE": "FG3M",
+        "3PT_MADE": "FG3M",
+        "3PT_FG": "FG3M",
+        "3P_FG": "FG3M",
+        "3PT_FGM": "FG3M",
+        "3P_FGM": "FG3M",
+        "3_PT_FG": "FG3M",
+        "3_PT_FGM": "FG3M",
+        "3PM": "FG3M",
+        "3PT": "FG3M",
+        "3PTM": "FG3M",
         "FG3M": "FG3M",
     }
-    return mapping.get(m)
+    if m in mapping:
+        return mapping[m]
+    return None
 
 
 def odds_to_implied_prob(american_odds) -> float | None:
@@ -185,24 +207,36 @@ def interp_quantile_over_prob(
     q_vals: list[float],
     scale_mult: float = 1.0,
 ) -> float:
-    """Computes P(Y > milestone) with proportional multiplicative exogenous scaling."""
+    """Computes P(Y > milestone) via monotone PCHIP CDF with right-continuous tie collapse."""
     shifted = np.sort(np.maximum(0.0, np.array(q_vals, dtype=float) * max(0.5, float(scale_mult))))
     qs = np.array(quantiles, dtype=float)
 
-    for i in range(1, len(shifted)):
-        if shifted[i] <= shifted[i - 1]:
-            shifted[i] = shifted[i - 1] + 1e-3
+    # Collapse identical knots (e.g., zero-inflated FG3M/AST) to highest CDF probability
+    knot_map: dict[float, float] = {}
+    for x_val, q_prob in zip(shifted, qs):
+        xk = round(float(x_val), 6)
+        knot_map[xk] = max(knot_map.get(xk, 0.0), float(q_prob))
+    ux = np.array(sorted(knot_map.keys()), dtype=float)
+    uq = np.array([knot_map[k] for k in ux], dtype=float)
 
-    if milestone <= shifted[0]:
-        span = max(0.5, shifted[1] - shifted[0])
-        cdf_val = qs[0] * math.exp(-max(0.0, shifted[0] - milestone) / span)
-    elif milestone >= shifted[-1]:
-        span = max(0.5, shifted[-1] - shifted[-2])
-        tail_rem = (1.0 - qs[-1]) * math.exp(-max(0.0, milestone - shifted[-1]) / span)
+    if len(ux) < 2:
+        return 0.50
+
+    iqr_span = max(0.75, (ux[-1] - ux[0]) / 2.56)
+    if milestone <= ux[0]:
+        left_span = max(0.75, ux[1] - ux[0], 0.5 * iqr_span)
+        cdf_val = uq[0] * math.exp(-max(0.0, ux[0] - milestone) / left_span)
+    elif milestone >= ux[-1]:
+        right_span = max(0.75, ux[-1] - ux[-2], 0.5 * iqr_span)
+        tail_rem = (1.0 - uq[-1]) * math.exp(-max(0.0, milestone - ux[-1]) / right_span)
         cdf_val = 1.0 - tail_rem
+    elif len(ux) >= 3:
+        pchip = PchipInterpolator(ux, uq, extrapolate=False)
+        cdf_val = float(pchip(milestone))
     else:
-        cdf_val = float(np.interp(milestone, shifted, qs))
+        cdf_val = float(np.interp(milestone, ux, uq))
 
+    cdf_val = max(0.0, min(1.0, cdf_val))
     return float(max(0.055, min(0.945, 1.0 - cdf_val)))
 
 
@@ -210,7 +244,7 @@ def fallback_over_prob(milestone: float, mean: float, std: float, market: str) -
     k = math.floor(milestone)
     if market == "FG3M" or mean < 4.0:
         mu = max(0.05, mean)
-        var = max(mu * 1.05, min(std ** 2, mu * 1.35))
+        var = max(mu * 1.05, min(std ** 2, mu * 2.25))
         if var <= mu * 1.02:
             return float(1.0 - poisson.cdf(k, mu))
         r = (mu ** 2) / (var - mu)
@@ -231,14 +265,20 @@ class UnifiedApexEngine:
         self.team_lookup = build_team_name_lookup()
         self.intel_db: dict[str, dict] = {}
         self.team_stats: dict[str, dict] = {}
+        self.opp_allowances: dict[str, dict] = {}
         self.team_off_rating: dict[str, float] = {}
         self.scratched_keys: set[str] = set()
         self.team_vacated_usg: dict[str, float] = {}
+        self.team_vacated_min: dict[str, float] = {}
+        self.player_vac_min_contrib: dict[str, float] = {}
         self.penalties: dict[str, float] = {}
         self.gtd_status: dict[str, str] = {}
         self.referee_mods: dict[str, dict] = {}
         self.xgb_models: dict = {}
+        self.min_model = None
+        self.min_feature_cols: list[str] = []
         self.feature_cols: list[str] = []
+        self.market_feature_cols: dict[str, list[str]] = {}
         self.quantiles: list[float] = [0.10, 0.25, 0.50, 0.75, 0.90]
         self.is_quantile_model: bool = False
         self.dispersion_scales: dict[str, float] = {}
@@ -268,6 +308,20 @@ class UnifiedApexEngine:
                     }
                     self.team_off_rating[abbr] = float(row.get("OFF_RATING", 113.0))
                 print(f"[+] Loaded {len(self.team_stats)} team defensive/pace profiles.")
+
+        if OPP_ALLOW_PATH.exists():
+            oa_df = pd.read_csv(OPP_ALLOW_PATH, encoding="utf-8-sig")
+            oa_df.columns = [str(c).strip().upper() for c in oa_df.columns]
+            if "TEAM_ABBREVIATION" in oa_df.columns:
+                for _, row in oa_df.iterrows():
+                    abbr = str(row["TEAM_ABBREVIATION"]).strip().upper()
+                    self.opp_allowances[abbr] = {
+                        "OPP_PTS_ALLOWED_PG": _safe_float(row.get("OPP_PTS_ALLOWED_PG"), 113.5),
+                        "OPP_REB_ALLOWED_PG": _safe_float(row.get("OPP_REB_ALLOWED_PG"), 44.0),
+                        "OPP_AST_ALLOWED_PG": _safe_float(row.get("OPP_AST_ALLOWED_PG"), 26.0),
+                        "OPP_FG3M_ALLOWED_PG": _safe_float(row.get("OPP_FG3M_ALLOWED_PG"), 13.0),
+                    }
+                print(f"[+] Loaded {len(self.opp_allowances)} team opponent-allowance profiles.")
 
         if INJURY_PATH.exists():
             inj_df = pd.read_csv(INJURY_PATH, encoding="utf-8-sig")
@@ -302,13 +356,44 @@ class UnifiedApexEngine:
                     # Strictly fresh absences (1-3 days); 4+ day absences are already baked into L5 rolling stats
                     if t_abbr and vac_usg >= 0.22 and gp_absent >= 5 and 1 <= days_out <= 3:
                         self.team_vacated_usg[t_abbr] = self.team_vacated_usg.get(t_abbr, 0.0) + vac_usg
-                elif any(k in status for k in ("QUESTIONABLE", "DOUBTFUL", "RESTRICTION", "GTD", "DAY-TO-DAY")):
+                    vac_min = _safe_float(p_prof.get("MIN_L5"), _safe_float(p_prof.get("MIN_STABLE"), 0.0))
+                    if t_abbr and vac_min >= 15.0 and gp_absent >= 3 and 1 <= days_out <= 12:
+                        self.team_vacated_min[t_abbr] = self.team_vacated_min.get(t_abbr, 0.0) + vac_min
+                        self.player_vac_min_contrib[p_key] = vac_min
+                elif "DOUBTFUL" in status:
+                    # Rule C: Block betting on DOUBTFUL player; only redistribute fresh absences (1-3 days)
+                    self.gtd_status[p_key] = "DOUBTFUL"
+                    p_prof = self.intel_db.get(p_key, {})
+                    t_abbr = (
+                        str(row.get(team_col, "")).strip().upper()
+                        if team_col and pd.notna(row.get(team_col))
+                        else str(p_prof.get("TEAM_ABBR", "")).strip().upper()
+                    )
+                    vac_usg = _safe_float(p_prof.get("USG_PCT_STABLE"), 0.0)
+                    last_g = str(p_prof.get("LAST_GAME_DATE", "")).strip()
+                    days_out = 999
+                    if last_g and last_g.lower() != "nan":
+                        try:
+                            days_out = (
+                                datetime.strptime(slate_date, "%Y-%m-%d")
+                                - datetime.strptime(last_g[:10], "%Y-%m-%d")
+                            ).days
+                        except ValueError:
+                            days_out = 999
+                    gp_absent = _safe_int(p_prof.get("GP_LOGS"), 0)
+                    if t_abbr and vac_usg >= 0.22 and gp_absent >= 5 and 1 <= days_out <= 3:
+                        self.team_vacated_usg[t_abbr] = self.team_vacated_usg.get(t_abbr, 0.0) + (0.65 * vac_usg)
+                    vac_min = _safe_float(p_prof.get("MIN_L5"), _safe_float(p_prof.get("MIN_STABLE"), 0.0))
+                    if t_abbr and vac_min >= 15.0 and gp_absent >= 3 and 1 <= days_out <= 12:
+                        self.team_vacated_min[t_abbr] = self.team_vacated_min.get(t_abbr, 0.0) + (0.65 * vac_min)
+                        self.player_vac_min_contrib[p_key] = 0.65 * vac_min
+                elif any(k in status for k in ("QUESTIONABLE", "RESTRICTION", "GTD", "DAY-TO-DAY")):
+                    # Rule C: Keep QUESTIONABLE at 0% teammate redistribution until official confirmation
                     limit_min = pd.to_numeric(row.get("RESTRICTION_LIMIT_MIN", 0.0), errors="coerce")
                     base_min = _safe_float(self.intel_db.get(p_key, {}).get("MIN_L10"), 28.0)
                     if pd.notna(limit_min) and limit_min > 0 and base_min > limit_min:
                         self.penalties[p_key] = max(0.65, float(limit_min) / base_min)
                     else:
-                        # Props void on DNP: never fabricate a -15% conditional haircut without a verified minutes cap
                         self.gtd_status[p_key] = status
             print(
                 f"[+] Injuries loaded: {len(self.scratched_keys)} OUT, "
@@ -338,6 +423,8 @@ class UnifiedApexEngine:
         if MANIFEST_PATH.exists():
             manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
             self.feature_cols = manifest.get("features", [])
+            self.market_feature_cols = manifest.get("market_features", {})
+            self.min_feature_cols = manifest.get("min_features", [])
             self.quantiles = manifest.get("quantiles", [0.10, 0.25, 0.50, 0.75, 0.90])
             self.is_quantile_model = str(manifest.get("model_type", "")).startswith("xgb_quantile")
             val_m = manifest.get("validation_metrics", {})
@@ -356,7 +443,15 @@ class UnifiedApexEngine:
                         self.xgb_models[market] = bst
                     except Exception as exc:
                         print(f"[-] Failed loading {market} brain: {exc}")
-            print(f"[+] Mounted {len(self.xgb_models)} XGBoost brains (quantiles={self.quantiles})")
+            if MIN_BRAIN_PATH.exists():
+                try:
+                    mbst = xgb.Booster()
+                    mbst.load_model(str(MIN_BRAIN_PATH))
+                    self.min_model = mbst
+                except Exception as exc:
+                    print(f"[-] Failed loading MIN brain: {exc}")
+            min_tag = " + Stage-1 MIN brain" if self.min_model is not None else ""
+            print(f"[+] Mounted {len(self.xgb_models)} XGBoost brains{min_tag} (quantiles={self.quantiles})")
 
     def _resolve_matchup_context(
         self, player_team: str, matchup: str, last_game_date: str, slate_date: str
@@ -396,8 +491,20 @@ class UnifiedApexEngine:
         is_b2b = 1.0 if rest_days == 1.0 else 0.0
         return resolved_team, is_home, opp_abbr, rest_days, is_b2b, trade_synced
 
-    def _build_feature_row(self, profile: dict, is_home: float, opp_abbr: str, rest_days: float, is_b2b: float) -> list[float]:
+    def _build_feature_row(self, profile: dict, is_home: float, opp_abbr: str, rest_days: float, is_b2b: float, cols: list[str] | None = None, min_hat: float | None = None, team_vac_min: float = 0.0) -> list[float]:
         opp_ctx = self.team_stats.get(opp_abbr, {"OPP_DEF_RATING": 112.0, "OPP_PACE": 99.0, "OPP_REB_PCT": 0.50})
+        opp_all = self.opp_allowances.get(
+            opp_abbr,
+            {
+                "OPP_PTS_ALLOWED_PG": 113.5,
+                "OPP_REB_ALLOWED_PG": 44.0,
+                "OPP_AST_ALLOWED_PG": 26.0,
+                "OPP_FG3M_ALLOWED_PG": 13.0,
+            },
+        )
+        pts_sea = _safe_float(profile.get("PTS_STABLE"), 10.0)
+        reb_sea = _safe_float(profile.get("REB_STABLE"), 3.5)
+        fg3m_sea = _safe_float(profile.get("FG3M_STABLE"), 1.0)
         combined = {
             "IS_HOME": is_home,
             "REST_DAYS": rest_days,
@@ -405,32 +512,61 @@ class UnifiedApexEngine:
             "GP_PRIOR": _safe_float(profile.get("GP_LOGS"), 10.0),
             "MIN_L5": _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 20.0)),
             "MIN_L10": _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 20.0)),
+            "MIN_STD10": _safe_float(profile.get("MIN_STD_10"), 4.5),
             "MIN_SEASON": _safe_float(profile.get("MIN_STABLE"), _safe_float(profile.get("MIN_L10"), 20.0)),
-            "PTS_L5": _safe_float(profile.get("PTS_L5"), _safe_float(profile.get("PTS_STABLE"), 10.0)),
-            "PTS_L10": _safe_float(profile.get("PTS_L10"), _safe_float(profile.get("PTS_STABLE"), 10.0)),
+            "PTS_L5": _safe_float(profile.get("PTS_L5"), pts_sea),
+            "PTS_L10": _safe_float(profile.get("PTS_L10"), pts_sea),
             "PTS_STD10": _safe_float(profile.get("PTS_STD_10"), 3.5),
-            "PTS_SEASON": _safe_float(profile.get("PTS_STABLE"), 10.0),
-            "REB_L5": _safe_float(profile.get("REB_L5"), _safe_float(profile.get("REB_STABLE"), 3.5)),
-            "REB_L10": _safe_float(profile.get("REB_L10"), _safe_float(profile.get("REB_STABLE"), 3.5)),
+            "PTS_SEASON": pts_sea,
+            "REB_L5": _safe_float(profile.get("REB_L5"), reb_sea),
+            "REB_L10": _safe_float(profile.get("REB_L10"), reb_sea),
             "REB_STD10": _safe_float(profile.get("REB_STD_10"), 2.25),
-            "REB_SEASON": _safe_float(profile.get("REB_STABLE"), 3.5),
+            "REB_SEASON": reb_sea,
             "AST_L5": _safe_float(profile.get("AST_L5"), _safe_float(profile.get("AST_STABLE"), 2.5)),
             "AST_L10": _safe_float(profile.get("AST_L10"), _safe_float(profile.get("AST_STABLE"), 2.5)),
             "AST_STD10": _safe_float(profile.get("AST_STD_10"), 1.75),
             "AST_SEASON": _safe_float(profile.get("AST_STABLE"), 2.5),
-            "FG3M_L5": _safe_float(profile.get("FG3M_L5"), _safe_float(profile.get("FG3M_STABLE"), 1.0)),
-            "FG3M_L10": _safe_float(profile.get("FG3M_L10"), _safe_float(profile.get("FG3M_STABLE"), 1.0)),
+            "FG3M_L5": _safe_float(profile.get("FG3M_L5"), fg3m_sea),
+            "FG3M_L10": _safe_float(profile.get("FG3M_L10"), fg3m_sea),
             "FG3M_STD10": _safe_float(profile.get("FG3M_STD_10"), 0.95),
-            "FG3M_SEASON": _safe_float(profile.get("FG3M_STABLE"), 1.0),
+            "FG3M_SEASON": fg3m_sea,
+            "FGA_L5": _safe_float(profile.get("FGA_L5"), pts_sea * 0.80),
+            "FGA_L10": _safe_float(profile.get("FGA_L10"), pts_sea * 0.80),
+            "FG3A_L5": _safe_float(profile.get("FG3A_L5"), fg3m_sea * 2.75),
+            "FG3A_L10": _safe_float(profile.get("FG3A_L10"), fg3m_sea * 2.75),
+            "FTA_L10": _safe_float(profile.get("FTA_L10"), pts_sea * 0.22),
+            "OREB_L10": _safe_float(profile.get("OREB_L10"), reb_sea * 0.25),
+            "DREB_L10": _safe_float(profile.get("DREB_L10"), reb_sea * 0.75),
+            "TOV_L10": _safe_float(profile.get("TOV_L10"), 1.2),
+            "PF_L10": _safe_float(profile.get("PF_L10"), 2.0),
+            "FG3_PCT_PIT": _safe_float(profile.get("FG3_PCT_PIT"), 0.360),
+            "FG3A_RATE_PIT": _safe_float(profile.get("FG3A_RATE_PIT"), 0.380),
+            "FTA_RATE_PIT": _safe_float(profile.get("FTA_RATE_PIT"), 0.240),
+            "DREB_SHARE_PIT": _safe_float(profile.get("DREB_SHARE_PIT"), 0.121),
+            "REB_SHARE_PIT": _safe_float(profile.get("REB_SHARE_PIT"), 0.118),
+            "AST_SHARE_PIT": _safe_float(profile.get("AST_SHARE_PIT"), 0.073),
             "EFG_DELTA_L5": _safe_float(profile.get("EFG_DELTA_L5"), 0.0),
             "USG_PCT_STABLE": _safe_float(profile.get("USG_PCT_STABLE"), 0.20),
             "PACE_STABLE": _safe_float(profile.get("PACE_STABLE"), 99.0),
             "KINETIC_RATIO": _safe_float(profile.get("KINETIC_RATIO"), 0.85),
             "FDI": _safe_float(profile.get("FDI"), 0.68),
             "WHISTLE_MULTIPLIER": _safe_float(profile.get("WHISTLE_MULTIPLIER"), 0.98),
+            "EARLY_FOUL_RATE_PIT": _safe_float(profile.get("EARLY_FOUL_RATE_PIT"), 0.060),
+            "Q4_SHOT_SHARE_PIT": _safe_float(profile.get("Q4_SHOT_SHARE_PIT"), 0.240),
+            "TEAM_VACATED_MIN_PIT": float(team_vac_min),
+            "MIN_HAT": float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0),
+            "PTS_PM_PIT": _safe_float(profile.get("PTS_PM_PIT"), 0.460),
+            "REB_PM_PIT": _safe_float(profile.get("REB_PM_PIT"), 0.180),
+            "AST_PM_PIT": _safe_float(profile.get("AST_PM_PIT"), 0.110),
+            "FG3M_PM_PIT": _safe_float(profile.get("FG3M_PM_PIT"), 0.055),
+            "PTS_RXM_PROJ": round(_safe_float(profile.get("PTS_PM_PIT"), 0.460) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
+            "REB_RXM_PROJ": round(_safe_float(profile.get("REB_PM_PIT"), 0.180) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
+            "AST_RXM_PROJ": round(_safe_float(profile.get("AST_PM_PIT"), 0.110) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
+            "FG3M_RXM_PROJ": round(_safe_float(profile.get("FG3M_PM_PIT"), 0.055) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
             **opp_ctx,
+            **opp_all,
         }
-        cols = self.feature_cols or list(combined.keys())
+        cols = cols or self.feature_cols or list(combined.keys())
         if not getattr(self, "_warned_missing_feats", False):
             missing = [c for c in cols if c not in combined]
             if missing:
@@ -438,12 +574,13 @@ class UnifiedApexEngine:
             self._warned_missing_feats = True
         return [float(combined.get(c, 0.0)) for c in cols]
 
-    def run(self, include_alternates: bool = False, target_date: str = "") -> None:
-        if not PROPS_PATH.exists():
-            print(f"[!] Missing props file: {PROPS_PATH}")
+    def run(self, include_alternates: bool = False, target_date: str = "", props_file: str = "") -> None:
+        active_props_path = Path(props_file) if props_file else PROPS_PATH
+        if not active_props_path.exists():
+            print(f"[!] Missing props file: {active_props_path}")
             return
 
-        props_df = pd.read_csv(PROPS_PATH, encoding="utf-8-sig")
+        props_df = pd.read_csv(active_props_path, encoding="utf-8-sig")
         props_df.columns = [str(c).strip() for c in props_df.columns]
         if props_df.empty:
             print("[!] hybrid_prop_master.csv is empty.")
@@ -452,7 +589,7 @@ class UnifiedApexEngine:
         if "Is_Live" in props_df.columns:
             props_df = props_df[pd.to_numeric(props_df["Is_Live"], errors="coerce").fillna(0) == 0].copy()
 
-        file_mtime_utc = datetime.fromtimestamp(PROPS_PATH.stat().st_mtime, tz=timezone.utc)
+        file_mtime_utc = datetime.fromtimestamp(active_props_path.stat().st_mtime, tz=timezone.utc)
         props_captured_iso = file_mtime_utc.isoformat()
         # Guard against cached in-play props captured after tip-off even when Is_Live is absent
         if "Commence_Time_UTC" in props_df.columns:
@@ -478,7 +615,100 @@ class UnifiedApexEngine:
         print("=" * 80)
         self.load_dependencies(slate_date)
 
+        def _norm_book_key(raw_bk, default_key: str = "williamhill_us") -> str:
+            bk = re.sub(r"[^a-z0-9_]+", "", str(raw_bk or "").strip().lower())
+            if not bk or bk == "nan":
+                return default_key
+            if bk in ("williamhill", "william_hill", "wh", "caesars", "czr", "williamhill_us", "pdf_source", "pdf", "manual", "manual_source"):
+                return "williamhill_us"
+            return bk
+
         sim_records = []
+        book_offer_records = []
+        playable_map: dict[tuple[str, str], list[tuple]] = {}
+        if not props_file and PLAYABLE_BOARD_PATH.exists():
+            try:
+                pb_df = pd.read_csv(PLAYABLE_BOARD_PATH, encoding="utf-8-sig")
+                if not pb_df.empty and "Game_Date" in pb_df.columns:
+                    pb_day = pb_df[pb_df["Game_Date"].astype(str).str.strip() == slate_date]
+                    for _, pr in pb_day.iterrows():
+                        pb_mkt = normalize_market(str(pr.get("Prop Type", "")), include_alternates=include_alternates)
+                        pb_pk = sanitize_name(pr.get("Player", ""))
+                        if not pb_mkt or not pb_pk:
+                            continue
+                        playable_map.setdefault((pb_pk, pb_mkt), []).append((
+                            _norm_book_key(pr.get("Book", ""), "draftkings"),
+                            pr.get("Milestone"),
+                            pr.get("Over_Odds"),
+                            pr.get("Under_Odds"),
+                        ))
+            except Exception:
+                playable_map = {}
+
+        # Auto-merge manual William Hill prop board (strictly matching slate_date)
+        manual_map: dict[tuple[str, str], list[tuple]] = {}
+        if not props_file and MANUAL_PROPS_PATH.exists():
+            try:
+                m_df = pd.read_csv(MANUAL_PROPS_PATH, encoding="utf-8-sig")
+                m_df.columns = [str(c).strip() for c in m_df.columns]
+                if not m_df.empty and "Game_Date" in m_df.columns:
+                    m_day = m_df[m_df["Game_Date"].astype(str).str.strip() == slate_date].copy()
+                    if "Is_Live" in m_day.columns:
+                        m_day = m_day[pd.to_numeric(m_day["Is_Live"], errors="coerce").fillna(0) == 0].copy()
+                    if not m_day.empty:
+                        existing_keys = {
+                            (
+                                sanitize_name(r.get("Player", "")),
+                                normalize_market(str(r.get("Prop Type", "")), include_alternates=include_alternates),
+                            )
+                            for _, r in props_df.iterrows()
+                        }
+                        extra_manual_rows = []
+                        n_manual_offers = 0
+                        for _, mr in m_day.iterrows():
+                            m_matchup = str(mr.get("Matchup", "")).strip().upper()
+                            m_pkey = sanitize_name(mr.get("Player", ""))
+                            m_mkt = normalize_market(str(mr.get("Prop Type", "")), include_alternates=include_alternates)
+                            if not m_matchup or not m_pkey or not m_mkt:
+                                continue
+                            k_m = (m_pkey, m_mkt)
+                            extracted = []
+                            if {"Book", "Milestone", "Over_Odds"}.issubset(m_day.columns):
+                                if pd.notna(mr.get("Milestone")) and str(mr.get("Milestone")).strip() != "":
+                                    extracted.append((
+                                        _norm_book_key(mr.get("Book"), "williamhill_us"),
+                                        mr.get("Milestone"),
+                                        mr.get("Over_Odds"),
+                                        mr.get("Under_Odds"),
+                                    ))
+                            else:
+                                slot_defs = [
+                                    (mr.get("Book1_Key"), "betmgm", "BetMGM_Milestone", "BetMGM_Odds", "BetMGM_Under_Odds"),
+                                    (mr.get("Book2_Key"), "williamhill_us", "Book2_Milestone", "Book2_Odds", "Book2_Under_Odds"),
+                                    ("williamhill_us", "williamhill_us", "WilliamHill_Milestone", "WilliamHill_Odds", "WilliamHill_Under_Odds"),
+                                ]
+                                for raw_bk, def_bk, ms_c, o_c, u_c in slot_defs:
+                                    if ms_c in m_day.columns and pd.notna(mr.get(ms_c)) and str(mr.get(ms_c)).strip() != "":
+                                        extracted.append((
+                                            _norm_book_key(raw_bk, def_bk),
+                                            mr.get(ms_c),
+                                            mr.get(o_c),
+                                            mr.get(u_c),
+                                        ))
+                            for offer_t in extracted:
+                                manual_map.setdefault(k_m, []).append(offer_t)
+                                n_manual_offers += 1
+                            if k_m not in existing_keys and extracted:
+                                extra_manual_rows.append(mr.to_dict())
+                                existing_keys.add(k_m)
+                        if extra_manual_rows:
+                            props_df = pd.concat([props_df, pd.DataFrame(extra_manual_rows)], ignore_index=True)
+                        print(
+                            f"[+] Merged manual prop board ({MANUAL_PROPS_PATH.name}): "
+                            f"{n_manual_offers} offers (+{len(extra_manual_rows)} manual-only rows) for {slate_date}"
+                        )
+            except Exception as exc:
+                print(f"[!] Manual prop board merge warning: {exc}")
 
         for _, row in props_df.iterrows():
             raw_prop = str(row.get("Prop Type", "")).upper().strip()
@@ -511,22 +741,43 @@ class UnifiedApexEngine:
             q_vec: list[float] | None = None
             mean_val: float | None = None
 
-            if XGB_AVAILABLE and market in self.xgb_models and self.feature_cols:
+            raw_vac_min = max(0.0, self.team_vacated_min.get(player_team, 0.0) - self.player_vac_min_contrib.get(p_key, 0.0))
+            team_vac_min = min(96.0, raw_vac_min)
+            min_l5_est = _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 20.0))
+            min_l10_est = _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 20.0))
+            min_hat = float(max(4.0, min(44.0, 0.55 * min_l5_est + 0.45 * min_l10_est)))
+            if XGB_AVAILABLE and self.min_model is not None and self.min_feature_cols:
                 try:
-                    feat_row = self._build_feature_row(profile, is_home, opp_abbr, rest_days, is_b2b)
-                    dmat = xgb.DMatrix(np.array([feat_row]), feature_names=self.feature_cols)
+                    m_row = self._build_feature_row(
+                        profile, is_home, opp_abbr, rest_days, is_b2b,
+                        cols=self.min_feature_cols, min_hat=min_hat, team_vac_min=team_vac_min,
+                    )
+                    m_dmat = xgb.DMatrix(np.array([m_row]), feature_names=self.min_feature_cols)
+                    min_hat = float(max(4.0, min(44.0, self.min_model.predict(m_dmat)[0])))
+                except Exception:
+                    pass
+
+            m_cols = self.market_feature_cols.get(market, self.feature_cols)
+            if XGB_AVAILABLE and market in self.xgb_models and m_cols:
+                try:
+                    feat_row = self._build_feature_row(
+                        profile, is_home, opp_abbr, rest_days, is_b2b,
+                        cols=m_cols, min_hat=min_hat, team_vac_min=team_vac_min,
+                    )
+                    dmat = xgb.DMatrix(np.array([feat_row]), feature_names=m_cols)
                     raw_pred = self.xgb_models[market].predict(dmat)[0]
                     if self.is_quantile_model and hasattr(raw_pred, "__len__") and len(raw_pred) == len(self.quantiles):
-                        q_raw = [max(0.0, float(v)) for v in raw_pred]
+                        q_raw = sorted(max(0.0, float(v)) for v in raw_pred)
                         # Split-conformal per-market dispersion scale loaded from model_feature_manifest.json
-                        disp_scale = self.dispersion_scales.get(market, 1.08 if market in ("PTS", "AST", "REB") else 1.0)
-                        if len(q_raw) == 5 and market in ("PTS", "AST", "REB") and abs(disp_scale - 1.0) > 1e-6:
+                        disp_scale = self.dispersion_scales.get(market, 1.05)
+                        if len(q_raw) == 5 and abs(disp_scale - 1.0) > 1e-6:
                             q_med = q_raw[2]
-                            q_vec = [max(0.0, q_med + disp_scale * (v - q_med)) for v in q_raw]
+                            q_vec = sorted(max(0.0, q_med + disp_scale * (v - q_med)) for v in q_raw)
                         else:
                             q_vec = q_raw
                         if len(q_vec) == 5:
-                            mean_val = max(0.1, float(np.dot(q_vec, [0.15, 0.225, 0.25, 0.225, 0.15])))
+                            # Right-skewed NBA count tail weight (accounts for 90th+ percentile upside spikes)
+                            mean_val = max(0.1, float(np.dot(q_vec, [0.13, 0.215, 0.25, 0.235, 0.17])))
                         else:
                             mean_val = max(0.1, q_vec[len(q_vec) // 2])
                         q_std = max(0.65, (q_vec[-1] - q_vec[0]) / 2.56)
@@ -551,37 +802,25 @@ class UnifiedApexEngine:
             elif p_key in self.gtd_status:
                 triggers.append(f"GTD({self.gtd_status[p_key][:1]})")
 
-            # Referee crew heuristics disabled (degraded graded Brier 0.2426 vs BASE 0.2368)
+            # Referee, MIN_SURGE, and TOT post-hoc heuristics disabled:
+            # MIN_L5/MIN_SEASON and OPP_PACE/OPP_DEF_RATING are top XGBoost inputs (TOT Brier 0.2567 vs BASE 0.2413).
             usg_pct = _safe_float(profile.get("USG_PCT_STABLE"), 0.20)
+            cons_books_n = _safe_int(row.get("Consensus_Books"), 0)
+
             vacated_usg = self.team_vacated_usg.get(player_team, 0.0)
-            if market == "PTS" and vacated_usg >= 0.25 and usg_pct >= 0.20:
-                vac_boost = 1.0 + min(0.025, vacated_usg * 0.06)
-                mean_val *= vac_boost
-                triggers.append(f"F09_VAC({vac_boost:.3f}x)")
+            # Only apply conservative half-strength F09_VAC when market consensus is thin (<3 books)
+            if self.min_model is None and cons_books_n < 3 and vacated_usg >= 0.25 and usg_pct >= 0.18:
+                f09_rates = {"PTS": 0.03, "AST": 0.035, "REB": 0.025}
+                f09_caps = {"PTS": 0.015, "AST": 0.020, "REB": 0.015}
+                if market in f09_rates:
+                    vac_boost = 1.0 + min(f09_caps[market], vacated_usg * f09_rates[market])
+                    mean_val *= vac_boost
+                    triggers.append(f"F09_VAC({vac_boost:.3f}x)")
 
             spread_raw = pd.to_numeric(row.get("Spread_Home"), errors="coerce")
             if pd.notna(spread_raw) and abs(float(spread_raw)) >= 12.5 and usg_pct >= 0.26:
                 mean_val *= 0.97
                 triggers.append(f"F24_BLOWOUT({abs(float(spread_raw)):.1f})")
-
-            # Residual Game-Total Anchor (damped surprise vs team-rating implied total; neutral on REB)
-            total_raw = pd.to_numeric(row.get("Game_Total"), errors="coerce")
-            if pd.notna(total_raw) and 170.0 <= float(total_raw) <= 275.0 and market in ("PTS", "AST", "FG3M"):
-                tm_off = self.team_off_rating.get(player_team, 113.0)
-                tm_def = self.team_stats.get(player_team, {}).get("OPP_DEF_RATING", 113.0)
-                tm_pace = self.team_stats.get(player_team, {}).get("OPP_PACE", 99.0)
-                opp_off = self.team_off_rating.get(opp_abbr, 113.0)
-                opp_def = self.team_stats.get(opp_abbr, {}).get("OPP_DEF_RATING", 113.0)
-                opp_pace = self.team_stats.get(opp_abbr, {}).get("OPP_PACE", 99.0)
-                exp_pace = 0.5 * (tm_pace + opp_pace)
-                exp_total = (0.5 * (tm_off + opp_def) + 0.5 * (opp_off + tm_def)) * (exp_pace / 100.0)
-                if exp_total > 150.0:
-                    total_surprise = (float(total_raw) / exp_total) - 1.0
-                    if abs(total_surprise) >= 0.025:
-                        elast = {"PTS": 0.50, "AST": 0.45, "FG3M": 0.40}[market]
-                        tot_mult = max(0.93, min(1.07, 1.0 + elast * total_surprise))
-                        mean_val *= tot_mult
-                        triggers.append(f"TOT({tot_mult:.3f}x)")
 
             garbage_share = _safe_float(profile.get("GARBAGE_SHOT_SHARE"), 0.0)
             if market in ("PTS", "FG3M") and garbage_share > 0.25:
@@ -597,22 +836,32 @@ class UnifiedApexEngine:
 
             exog_mult = mean_val / max(0.1, baseline_mean)
 
-            book_candidates = [
+            extra_pb = playable_map.get((p_key, market), [])
+            base_cands = list(extra_pb) if extra_pb else [
                 (
-                    str(row.get("Book1_Key", "betmgm") or "betmgm"),
+                    _norm_book_key(row.get("Book1_Key", "betmgm"), "betmgm"),
                     row.get("BetMGM_Milestone"),
                     row.get("BetMGM_Odds"),
                     row.get("BetMGM_Under_Odds"),
                 ),
                 (
-                    str(row.get("Book2_Key", "draftkings") or "draftkings"),
+                    _norm_book_key(row.get("Book2_Key", "draftkings"), "draftkings"),
                     row.get("Book2_Milestone"),
                     row.get("Book2_Odds"),
                     row.get("Book2_Under_Odds"),
                 ),
             ]
+            manual_cands = manual_map.get((p_key, market), [])
+            book_candidates = []
+            seen_cands = set()
+            for cand_t in base_cands + manual_cands:
+                c_key = (str(cand_t[0]), str(cand_t[1]), str(cand_t[2]), str(cand_t[3]))
+                if c_key not in seen_cands:
+                    seen_cands.add(c_key)
+                    book_candidates.append(cand_t)
 
             best_offer = None
+            per_book_best: dict[str, dict] = {}
             for book_name, pt_raw, over_odds_raw, under_odds_raw in book_candidates:
                 if pd.isna(pt_raw) or str(pt_raw).strip() == "":
                     continue
@@ -624,7 +873,7 @@ class UnifiedApexEngine:
                 if fair_over is None or vig_over is None:
                     continue
 
-                if q_vec is not None and market != "FG3M":
+                if q_vec is not None and (q_vec[-1] - q_vec[0]) >= 0.10:
                     raw_over = interp_quantile_over_prob(milestone, self.quantiles, q_vec, scale_mult=exog_mult)
                 else:
                     raw_over = fallback_over_prob(milestone, mean_val, std_val, market)
@@ -643,56 +892,94 @@ class UnifiedApexEngine:
                 prob_over = round(max(0.50, min(99.50, cal_over * 100.0)), 2)
                 prob_under = round(100.0 - prob_over, 2)
 
+                overround = round((vig_over + vig_under) - 1.0, 4) if (is_two_way and vig_under is not None) else 0.09
                 over_american = int(float(over_odds_raw))
                 ev_over = round((prob_over / 100.0) - fair_over, 4)
                 ret_over = round((prob_over / 100.0) * american_to_decimal(over_american) - 1.0, 4)
+                perf_z_over = round((mean_val - milestone) / max(0.5, std_val), 3)
                 cand_over = {
                     "Side": "OVER",
                     "Book": book_name,
                     "Milestone": milestone,
                     "Odds": over_american,
+                    "Raw_Model_Prob_%": round(raw_over * 100.0, 2),
+                    "Perf_Z_Score": perf_z_over,
                     "Model_Prob_%": prob_over,
+                    "Prior_Prob_%": round(prior_over * 100.0, 2),
                     "NoVig_Prob_%": round(fair_over * 100.0, 2),
                     "Vig_Prob_%": round(vig_over * 100.0, 2),
+                    "Overround": overround,
                     "EV_Edge": ev_over,
                     "EV_Return": ret_over,
                     "Two_Way": is_two_way,
                 }
                 if best_offer is None or cand_over["EV_Return"] > best_offer["EV_Return"]:
                     best_offer = cand_over
+                if book_name not in per_book_best or cand_over["EV_Return"] > per_book_best[book_name]["EV_Return"]:
+                    per_book_best[book_name] = cand_over
 
                 if self.side == "both" and is_two_way and fair_under is not None and vig_under is not None:
                     under_american = int(float(under_odds_raw))
                     ev_under = round((prob_under / 100.0) - fair_under, 4)
                     ret_under = round((prob_under / 100.0) * american_to_decimal(under_american) - 1.0, 4)
+                    perf_z_under = round((milestone - mean_val) / max(0.5, std_val), 3)
                     cand_under = {
                         "Side": "UNDER",
                         "Book": book_name,
                         "Milestone": milestone,
                         "Odds": under_american,
+                        "Raw_Model_Prob_%": round((1.0 - raw_over) * 100.0, 2),
+                        "Perf_Z_Score": perf_z_under,
                         "Model_Prob_%": prob_under,
+                        "Prior_Prob_%": round((1.0 - prior_over) * 100.0, 2),
                         "NoVig_Prob_%": round(fair_under * 100.0, 2),
                         "Vig_Prob_%": round(vig_under * 100.0, 2),
+                        "Overround": overround,
                         "EV_Edge": ev_under,
                         "EV_Return": ret_under,
                         "Two_Way": is_two_way,
                     }
                     if best_offer is None or cand_under["EV_Return"] > best_offer["EV_Return"]:
                         best_offer = cand_under
+                    if book_name not in per_book_best or cand_under["EV_Return"] > per_book_best[book_name]["EV_Return"]:
+                        per_book_best[book_name] = cand_under
 
             if best_offer is None:
                 continue
 
             gp_prior = _safe_float(profile.get("GP_LOGS"), 0.0)
-            req_edge = self.min_ev if best_offer["Side"] == "OVER" else (self.min_ev + 0.005)
+            b2b_pen = 0.010 if is_b2b >= 0.5 else 0.0
+            if is_b2b >= 0.5:
+                triggers.append("B2B")
+            req_edge = (self.min_ev if best_offer["Side"] == "OVER" else (self.min_ev + 0.005)) + b2b_pen
             gtd_ok = self.allow_gtd or (p_key not in self.gtd_status)
+            min_l5 = _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 0.0))
             min_l10 = _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 0.0))
-            role_ok = (min_l10 >= 18.0) if market == "REB" else (usg_pct >= self.min_usage)
+            min_floor_ok = max(min_l5, min_l10) >= 16.0
+            role_ok = min_floor_ok and ((min_l10 >= 18.0) if market == "REB" else (usg_pct >= self.min_usage))
+            # Universal UNDER market-shock guard: blocks lines marked up >=15% AND >=0.85 sigma (injury/promotion news)
+            under_shock_z = (best_offer["Milestone"] - mean_val) / max(1.0, std_val)
+            under_shock_ratio = best_offer["Milestone"] / max(0.5, mean_val)
+            shock_ok = not (
+                best_offer["Side"] == "UNDER"
+                and (
+                    (under_shock_ratio >= 1.15 and under_shock_z >= 0.85)
+                    or (min_l10 < 20.0 and under_shock_z > 1.25)
+                )
+            )
+            if not shock_ok:
+                triggers.append("MKT_SHOCK_TRAP")
+            perf_aligned = (best_offer["Raw_Model_Prob_%"] >= 52.0) and (best_offer["Perf_Z_Score"] >= 0.10)
+            under_mkt_aligned = (best_offer["Side"] != "UNDER") or (best_offer["NoVig_Prob_%"] >= 50.0) or (p_key in self.penalties)
             base_gate = (
-                gtd_ok
+                best_offer["Two_Way"]
+                and perf_aligned
+                and under_mkt_aligned
+                and gtd_ok
                 and role_ok
+                and shock_ok
                 and gp_prior >= 5.0
-                and 42.0 <= best_offer["Model_Prob_%"] <= 72.0
+                and 42.0 <= best_offer["Model_Prob_%"] <= 68.0
                 and best_offer["EV_Edge"] <= self.max_ev
             )
             is_buy = (
@@ -703,8 +990,9 @@ class UnifiedApexEngine:
             is_lean = (
                 not is_buy
                 and base_gate
+                and best_offer["Overround"] <= 0.065
                 and best_offer["EV_Edge"] >= max(0.035, req_edge)
-                and 0.010 <= best_offer["EV_Return"] < 0.020
+                and 0.015 <= best_offer["EV_Return"] < 0.020
             )
             action = (
                 f"BUY {best_offer['Side']}"
@@ -736,8 +1024,15 @@ class UnifiedApexEngine:
                     "Odds": best_offer["Odds"],
                     "Expected_Target": round(mean_val, 2),
                     "Proj_Std": round(std_val, 2),
+                    "MIN_L10": round(min_l10, 1),
+                    "MIN_HAT": round(min_hat, 1),
+                    "Vacated_Team_Min": round(team_vac_min, 1),
+                    "Raw_Model_Prob_%": best_offer["Raw_Model_Prob_%"],
+                    "Perf_Z_Score": best_offer["Perf_Z_Score"],
                     "Model_Prob_%": best_offer["Model_Prob_%"],
+                    "Prior_Prob_%": best_offer["Prior_Prob_%"],
                     "NoVig_Prob_%": best_offer["NoVig_Prob_%"],
+                    "Overround": best_offer["Overround"],
                     "EV_Edge": best_offer["EV_Edge"],
                     "EV_Return": best_offer["EV_Return"],
                     "Kelly_025x": kelly_stake,
@@ -746,6 +1041,57 @@ class UnifiedApexEngine:
                     "Action": action,
                 }
             )
+
+            for bk_name, bk_off in per_book_best.items():
+                bk_req = (self.min_ev if bk_off["Side"] == "OVER" else (self.min_ev + 0.005)) + b2b_pen
+                bk_shock_z = (bk_off["Milestone"] - mean_val) / max(1.0, std_val)
+                bk_shock_ratio = bk_off["Milestone"] / max(0.5, mean_val)
+                bk_shock_ok = not (
+                    bk_off["Side"] == "UNDER"
+                    and (
+                        (bk_shock_ratio >= 1.15 and bk_shock_z >= 0.85)
+                        or (min_l10 < 20.0 and bk_shock_z > 1.25)
+                    )
+                )
+                bk_perf_aligned = (bk_off["Raw_Model_Prob_%"] >= 52.0) and (bk_off["Perf_Z_Score"] >= 0.10)
+                bk_under_mkt = (bk_off["Side"] != "UNDER") or (bk_off["NoVig_Prob_%"] >= 50.0) or (p_key in self.penalties)
+                bk_buy = (
+                    bk_off["Two_Way"]
+                    and bk_perf_aligned
+                    and bk_under_mkt
+                    and gtd_ok
+                    and role_ok
+                    and bk_shock_ok
+                    and gp_prior >= 5.0
+                    and 42.0 <= bk_off["Model_Prob_%"] <= 68.0
+                    and bk_req <= bk_off["EV_Edge"] <= self.max_ev
+                    and bk_off["EV_Return"] >= 0.020
+                )
+                if bk_buy:
+                    book_offer_records.append({
+                        "Game_Date": slate_date,
+                        "Matchup": matchup,
+                        "Team": player_team,
+                        "Opp": opp_abbr,
+                        "Player": player,
+                        "Market": market,
+                        "Side": bk_off["Side"],
+                        "Book": bk_name,
+                        "Milestone": bk_off["Milestone"],
+                        "Odds": bk_off["Odds"],
+                        "Expected_Target": round(mean_val, 2),
+                        "MIN_L10": round(min_l10, 1),
+                        "MIN_HAT": round(min_hat, 1),
+                        "Raw_Model_Prob_%": bk_off["Raw_Model_Prob_%"],
+                        "Perf_Z_Score": bk_off["Perf_Z_Score"],
+                        "Model_Prob_%": bk_off["Model_Prob_%"],
+                        "Prior_Prob_%": bk_off["Prior_Prob_%"],
+                        "NoVig_Prob_%": bk_off["NoVig_Prob_%"],
+                        "Overround": bk_off["Overround"],
+                        "EV_Edge": bk_off["EV_Edge"],
+                        "EV_Return": bk_off["EV_Return"],
+                        "Action": f"BUY {bk_off['Side']}",
+                    })
 
         if not sim_records:
             print("[!] Zero new pre-tipoff predictions generated (all games on cached board already commenced).")
@@ -756,10 +1102,24 @@ class UnifiedApexEngine:
 
         df_new = pd.DataFrame(sim_records)
 
-        # Preserve earlier pre-tipoff rows for games that have already commenced
+        # Preserve earlier pre-tipoff rows for commenced games AND earliest Props_Captured_UTC for unbiased CLV
         if slate_out.exists():
             df_prev = pd.read_csv(slate_out, encoding="utf-8-sig")
             if not df_prev.empty and "Matchup" in df_prev.columns:
+                if {"Matchup", "Player", "Market", "Props_Captured_UTC"}.issubset(df_prev.columns):
+                    prev_ts = {}
+                    for _, pr in df_prev.iterrows():
+                        k_ts = (str(pr["Matchup"]), str(pr["Player"]), str(pr["Market"]))
+                        ts_val = str(pr["Props_Captured_UTC"])
+                        if ts_val and ts_val.lower() != "nan":
+                            if k_ts not in prev_ts or ts_val < prev_ts[k_ts]:
+                                prev_ts[k_ts] = ts_val
+                    df_new["Props_Captured_UTC"] = [
+                        min(str(r["Props_Captured_UTC"]), prev_ts[(str(r["Matchup"]), str(r["Player"]), str(r["Market"]))])
+                        if (str(r["Matchup"]), str(r["Player"]), str(r["Market"])) in prev_ts
+                        else str(r["Props_Captured_UTC"])
+                        for _, r in df_new.iterrows()
+                    ]
                 active_matchups = set(df_new["Matchup"].unique())
                 df_locked = df_prev[~df_prev["Matchup"].isin(active_matchups)]
                 df_all = pd.concat([df_locked, df_new], ignore_index=True)
@@ -783,11 +1143,28 @@ class UnifiedApexEngine:
         parlay_out = SIM_DIR / f"PARLAY_EV_SELECTIONS_{slate_date}.csv"
         df_parlay.to_csv(parlay_out, index=False, encoding="utf-8-sig")
 
+        if book_offer_records:
+            bo_out = SIM_DIR / f"BOOK_OFFERS_{slate_date}.csv"
+            bo_new = pd.DataFrame(book_offer_records)
+            if bo_out.exists():
+                bo_prev = pd.read_csv(bo_out, encoding="utf-8-sig")
+                if not bo_prev.empty and "Matchup" in bo_prev.columns:
+                    bo_locked = bo_prev[~bo_prev["Matchup"].isin(set(df_new["Matchup"].unique()))]
+                    bo_all = pd.concat([bo_locked, bo_new], ignore_index=True)
+                else:
+                    bo_all = bo_new
+            else:
+                bo_all = bo_new
+            bo_all.sort_values(
+                by=["Book", "EV_Return", "Model_Prob_%"], ascending=[True, False, False]
+            ).to_csv(bo_out, index=False, encoding="utf-8-sig")
+            print(f"[+] Multi-Book Same-Book BUY Pool ({len(bo_all)} offers) -> {bo_out}")
+
         print(f"\n[+] Full Calibrated Slate ({len(df_all)} lines) -> {slate_out}")
         print(f"[+] High-EV Parlay Picks ({len(df_parlay)} lines) -> {parlay_out}")
         cols = [
             "Matchup", "Player", "Market", "Side", "Book",
-            "Milestone", "Odds", "Expected_Target", "Model_Prob_%", "NoVig_Prob_%", "EV_Edge", "EV_Return", "Kelly_025x", "Triggers"
+            "Milestone", "Odds", "Expected_Target", "MIN_L10", "Raw_Model_Prob_%", "Perf_Z_Score", "Model_Prob_%", "NoVig_Prob_%", "EV_Edge", "EV_Return", "Triggers"
         ]
         if not df_parlay.empty:
             print("\n--- TOP CALIBRATED NO-VIG EV SELECTIONS (BUY | 0.25x KELLY) ---")
@@ -808,6 +1185,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-per-game", type=int, default=1, help="Max parlay legs per matchup (default: 1).")
     parser.add_argument("--date", type=str, default="", help="Expected slate date (YYYY-MM-DD).")
     parser.add_argument("--allow-gtd", action="store_true", help="Allow BUY signals on QUESTIONABLE/GTD players without verified minutes caps.")
+    parser.add_argument("--props-file", type=str, default="", help="Optional custom prop board CSV path (defaults to Prop Master/hybrid_prop_master.csv).")
     args = parser.parse_args()
 
     engine = UnifiedApexEngine(
@@ -817,4 +1195,4 @@ if __name__ == "__main__":
         max_per_game=args.max_per_game,
         allow_gtd=args.allow_gtd,
     )
-    engine.run(include_alternates=args.include_alternates, target_date=args.date)
+    engine.run(include_alternates=args.include_alternates, target_date=args.date, props_file=args.props_file)

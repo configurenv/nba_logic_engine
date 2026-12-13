@@ -126,6 +126,7 @@ def grade_date(slate_date: str) -> None:
         print(f"[+] Loaded {len(day_logs)} player box-score rows from ESPN for {slate_date}.")
 
     day_logs["P_KEY"] = day_logs["PLAYER_NAME"].apply(sanitize_name)
+    day_logs = day_logs.drop_duplicates(subset=["P_KEY"], keep="last")
     slate["P_KEY"] = slate["Player"].apply(sanitize_name)
 
     merged = slate.merge(day_logs[["P_KEY", "MIN", "PTS", "REB", "AST", "FG3M"]], on="P_KEY", how="inner")
@@ -181,22 +182,38 @@ def grade_date(slate_date: str) -> None:
                 day_hist = day_hist.sort_values("Captured_At_UTC")
                 mkt_rev = {"POINTS": "PTS", "REBOUNDS": "REB", "ASSISTS": "AST", "THREES": "FG3M"}
                 day_hist["Market"] = day_hist["Prop Type"].astype(str).str.upper().map(lambda x: mkt_rev.get(x, x))
-                clv_vals, close_ms_vals, line_move_vals = [], [], []
-                slate_n_snaps = int(day_hist["Captured_At_UTC"].nunique())
+                clv_vals, clv_est_vals, close_ms_vals, line_move_vals = [], [], [], []
+                min_close_gap = pd.Timedelta(minutes=15)
                 day_hist["_cap_dt"] = pd.to_datetime(day_hist["Captured_At_UTC"], utc=True, errors="coerce")
                 for _, r in merged.iterrows():
                     player_hist = day_hist[(day_hist["P_KEY"] == r["P_KEY"]) & (day_hist["Market"] == r["Market"])]
-                    clv, close_ms, line_mv = np.nan, np.nan, np.nan
+                    clv, clv_est, close_ms, line_mv = np.nan, np.nan, np.nan, np.nan
                     has_close = False
                     if not player_hist.empty:
                         hrow = player_hist.iloc[-1]
                         if "Props_Captured_UTC" in merged.columns and pd.notna(r.get("Props_Captured_UTC")):
                             bet_dt = pd.to_datetime(r["Props_Captured_UTC"], utc=True, errors="coerce")
-                            has_close = pd.notna(bet_dt) and pd.notna(hrow["_cap_dt"]) and (hrow["_cap_dt"] > bet_dt)
+                            has_close = (
+                                pd.notna(bet_dt)
+                                and pd.notna(hrow["_cap_dt"])
+                                and ((hrow["_cap_dt"] - bet_dt) >= min_close_gap)
+                            )
                         else:
-                            has_close = slate_n_snaps >= 2 and player_hist["Captured_At_UTC"].nunique() >= 2
+                            first_dt = player_hist.iloc[0]["_cap_dt"]
+                            has_close = (
+                                pd.notna(first_dt)
+                                and pd.notna(hrow["_cap_dt"])
+                                and ((hrow["_cap_dt"] - first_dt) >= min_close_gap)
+                            )
                     if has_close:
                         target_ms = float(r["Milestone"])
+                        # Priority 1: Sharp multi-book consensus closing line; Priority 2: Book-specific close
+                        close_offers = []
+                        cons_ms = pd.to_numeric(hrow.get("Consensus_Milestone"), errors="coerce")
+                        cons_fo = pd.to_numeric(hrow.get("Consensus_NoVig_Over"), errors="coerce")
+                        if pd.notna(cons_ms) and pd.notna(cons_fo) and 0.01 <= float(cons_fo) <= 0.99:
+                            close_offers.append((float(cons_ms), float(cons_fo)))
+
                         b_key = str(r.get("Book", "")).strip().lower()
                         b2_key = str(hrow.get("Book2_Key", "")).strip().lower()
                         book_candidates = []
@@ -211,20 +228,31 @@ def grade_date(slate_date: str) -> None:
                         for ms_col, o_col, u_col in book_candidates:
                             ms_val = pd.to_numeric(hrow.get(ms_col), errors="coerce")
                             fair_o = power_novig_over(hrow.get(o_col), hrow.get(u_col))
-                            if pd.isna(ms_val) or fair_o is None:
-                                continue
-                            close_ms = float(ms_val)
+                            if pd.notna(ms_val) and fair_o is not None:
+                                close_offers.append((float(ms_val), float(fair_o)))
+
+                        if close_offers:
+                            close_ms, fair_o = close_offers[0]
                             line_mv = round((close_ms - target_ms) if r["Side"] == "OVER" else (target_ms - close_ms), 2)
+                            close_p = fair_o if r["Side"] == "OVER" else (1.0 - fair_o)
+                            open_p_pct = float(r["NoVig_Prob_%"])
                             if abs(close_ms - target_ms) <= 1e-6:
-                                close_p = fair_o if r["Side"] == "OVER" else (1.0 - fair_o)
-                                clv = round((close_p * 100.0) - float(r["NoVig_Prob_%"]), 2)
-                            break
+                                clv = round((close_p * 100.0) - open_p_pct, 2)
+                                clv_est = clv
+                            else:
+                                sigma = max(0.5, float(r.get("Proj_Std", 2.0)))
+                                exp_t = float(r.get("Expected_Target", target_ms))
+                                z = (target_ms - exp_t) / sigma
+                                local_pdf = (1.0 / (math.sqrt(2.0 * math.pi) * sigma)) * math.exp(-0.5 * (z ** 2))
+                                clv_est = round(((close_p * 100.0) - open_p_pct) + (100.0 * line_mv * local_pdf), 2)
                     clv_vals.append(clv)
+                    clv_est_vals.append(clv_est)
                     close_ms_vals.append(close_ms)
                     line_move_vals.append(line_mv)
                 merged["Close_Milestone"] = close_ms_vals
                 merged["CLV_Line_Move"] = line_move_vals
                 merged["CLV_Prob_Pts"] = clv_vals
+                merged["CLV_Est_Prob_Pts"] = clv_est_vals
 
     out_path = SIM_DIR / f"GRADED_SLATE_{slate_date}.csv"
     merged.drop(columns=["P_KEY"]).to_csv(out_path, index=False, encoding="utf-8-sig")
@@ -240,14 +268,19 @@ def grade_date(slate_date: str) -> None:
         f"  Overall MAE:   {merged['Abs_Err'].mean():.2f} | Model Brier: {mod_b:.4f} (Mkt: {mkt_b:.4f}, BSS: {bss:+.4f}) | "
         f"LogLoss: {merged['LogLoss'].mean():.4f} (Mkt: {merged['Market_LogLoss'].mean():.4f})"
     )
-    if "CLV_Prob_Pts" in merged.columns and merged["CLV_Prob_Pts"].notna().any():
-        n_clv = int(merged["CLV_Prob_Pts"].notna().sum())
+    if "CLV_Est_Prob_Pts" in merged.columns and merged["CLV_Est_Prob_Pts"].notna().any():
+        n_est = int(merged["CLV_Est_Prob_Pts"].notna().sum())
+        n_ex = int(merged["CLV_Prob_Pts"].notna().sum()) if "CLV_Prob_Pts" in merged.columns else 0
+        ex_str = f"Exact: {merged['CLV_Prob_Pts'].mean():+.2f} (n={n_ex}) | " if n_ex > 0 else ""
         mv_str = (
             f" | Mean Line Move: {merged['CLV_Line_Move'].mean():+.2f} pts"
             if "CLV_Line_Move" in merged.columns and merged["CLV_Line_Move"].notna().any()
             else ""
         )
-        print(f"  Mean CLV:      {merged['CLV_Prob_Pts'].mean():+.2f} prob pts (n={n_clv}){mv_str}")
+        buy_clv_str = ""
+        if not buys.empty and buys["CLV_Est_Prob_Pts"].notna().any():
+            buy_clv_str = f" | BUY CLV: {buys['CLV_Est_Prob_Pts'].mean():+.2f} (n={int(buys['CLV_Est_Prob_Pts'].notna().sum())})"
+        print(f"  Mean CLV:      {ex_str}All-Lines Est: {merged['CLV_Est_Prob_Pts'].mean():+.2f} prob pts (n={n_est}){mv_str}{buy_clv_str}")
     mkt_all = merged.groupby("Market").agg(
         count=("Won", "count"),
         mae=("Abs_Err", "mean"),

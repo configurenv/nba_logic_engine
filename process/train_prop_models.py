@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V3.1)
-Inputs:
-  - Logs/Forensic_Game_Logs.csv
-  - Logs/QUANTUM_STABILIZED_INTEL.csv
-  - Logs/League_Advanced_Stats.csv
-Outputs:
-  - Models/omega_actual_{pts,ast,reb,fg3m}_brain.json
-  - Models/model_feature_manifest.json
+NBA LOGIC ENGINE -- TWO-STAGE MINUTES + QUANTILE XGBOOST TRAINER (V3.6)
+Stage 1: Leak-free expected minutes brain (Models/omega_actual_min_brain.json) using
+         rolling minutes, foul-trouble risk, rest/B2B, opponent pace, and historical
+         missing-teammate vacated minutes (TEAM_VACATED_MIN_PIT).
+Stage 2: Per-market 5-quantile XGBoost brains conditioned on out-of-fold MIN_HAT and
+         Empirical Bayes per-minute rate x MIN_HAT projections ({MKT}_RXM_PROJ).
 """
 
 import json
 import re
 import unicodedata
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -31,45 +30,81 @@ MODELS_DIR = BASE_DIR / "Models"
 
 GAME_LOGS_PATH = LOGS_DIR / "Forensic_Game_Logs.csv"
 INTEL_PATH = LOGS_DIR / "QUANTUM_STABILIZED_INTEL.csv"
-TEAM_STATS_PATH = LOGS_DIR / "League_Advanced_Stats.csv"
+PBP_GAME_PATH = LOGS_DIR / "PBP_GAME_FEATURES.csv"
 MANIFEST_PATH = MODELS_DIR / "model_feature_manifest.json"
 
 QUANTILES = [0.10, 0.25, 0.50, 0.75, 0.90]
 
-FEATURE_COLUMNS = [
+MIN_FEATURE_COLUMNS = [
     "IS_HOME",
     "REST_DAYS",
     "IS_B2B",
     "GP_PRIOR",
     "MIN_L5",
     "MIN_L10",
+    "MIN_STD10",
     "MIN_SEASON",
-    "PTS_L5",
-    "PTS_L10",
-    "PTS_STD10",
-    "PTS_SEASON",
-    "REB_L5",
-    "REB_L10",
-    "REB_STD10",
-    "REB_SEASON",
-    "AST_L5",
-    "AST_L10",
-    "AST_STD10",
-    "AST_SEASON",
-    "FG3M_L5",
-    "FG3M_L10",
-    "FG3M_STD10",
-    "FG3M_SEASON",
-    "EFG_DELTA_L5",
     "USG_PCT_STABLE",
     "PACE_STABLE",
-    "KINETIC_RATIO",
-    "FDI",
-    "WHISTLE_MULTIPLIER",
-    "OPP_DEF_RATING",
+    "PF_L10",
+    "EARLY_FOUL_RATE_PIT",
+    "Q4_SHOT_SHARE_PIT",
     "OPP_PACE",
-    "OPP_REB_PCT",
+    "OPP_DEF_RATING",
+    "TEAM_VACATED_MIN_PIT",
 ]
+
+_COMMON_CTX = [
+    "IS_HOME",
+    "REST_DAYS",
+    "IS_B2B",
+    "GP_PRIOR",
+    "MIN_L5",
+    "MIN_L10",
+    "MIN_STD10",
+    "MIN_SEASON",
+    "MIN_HAT",
+    "TEAM_VACATED_MIN_PIT",
+    "USG_PCT_STABLE",
+    "PACE_STABLE",
+    "PF_L10",
+    "EARLY_FOUL_RATE_PIT",
+    "OPP_PACE",
+]
+
+MARKET_FEATURE_COLUMNS = {
+    "PTS": _COMMON_CTX + [
+        "PTS_L5", "PTS_L10", "PTS_STD10", "PTS_SEASON",
+        "PTS_PM_PIT", "PTS_RXM_PROJ",
+        "FGA_L5", "FGA_L10", "FG3A_L5", "FG3A_L10", "FTA_L10",
+        "FG3_PCT_PIT", "FG3A_RATE_PIT", "FTA_RATE_PIT", "EFG_DELTA_L5",
+        "Q4_SHOT_SHARE_PIT", "KINETIC_RATIO", "FDI", "WHISTLE_MULTIPLIER",
+        "OPP_DEF_RATING", "OPP_PTS_ALLOWED_PG",
+    ],
+    "AST": _COMMON_CTX + [
+        "AST_L5", "AST_L10", "AST_STD10", "AST_SEASON",
+        "AST_PM_PIT", "AST_RXM_PROJ",
+        "AST_SHARE_PIT", "TOV_L10", "PTS_L10", "PTS_SEASON", "FGA_L10",
+        "REB_L10", "Q4_SHOT_SHARE_PIT", "KINETIC_RATIO", "FDI",
+        "OPP_DEF_RATING", "OPP_AST_ALLOWED_PG",
+    ],
+    "REB": _COMMON_CTX + [
+        "REB_L5", "REB_L10", "REB_STD10", "REB_SEASON",
+        "REB_PM_PIT", "REB_RXM_PROJ",
+        "OREB_L10", "DREB_L10", "DREB_SHARE_PIT", "REB_SHARE_PIT",
+        "PTS_L10", "FGA_L10", "KINETIC_RATIO",
+        "OPP_DEF_RATING", "OPP_REB_PCT", "OPP_REB_ALLOWED_PG",
+    ],
+    "FG3M": _COMMON_CTX + [
+        "FG3M_L5", "FG3M_L10", "FG3M_STD10", "FG3M_SEASON",
+        "FG3M_PM_PIT", "FG3M_RXM_PROJ",
+        "FG3A_L5", "FG3A_L10", "FG3_PCT_PIT", "FG3A_RATE_PIT",
+        "FGA_L5", "FGA_L10", "PTS_L10", "AST_L10", "EFG_DELTA_L5",
+        "Q4_SHOT_SHARE_PIT", "FDI", "OPP_DEF_RATING", "OPP_FG3M_ALLOWED_PG",
+    ],
+}
+
+FEATURE_COLUMNS = sorted(set(MIN_FEATURE_COLUMNS) | {f for fl in MARKET_FEATURE_COLUMNS.values() for f in fl})
 
 
 def normalize_name(name: str) -> str:
@@ -78,6 +113,107 @@ def normalize_name(name: str) -> str:
     decomposed = unicodedata.normalize("NFKD", str(name))
     ascii_str = decomposed.encode("ascii", "ignore").decode("ascii")
     return re.sub(r"\s+", " ", ascii_str).strip().upper()
+
+
+def _compute_team_vacated_minutes_pit(logs: pd.DataFrame) -> pd.Series:
+    """Strictly prior-5-team-game missing rotation minutes (>=15 MIN_L5, >=2 prior team games)."""
+    if not {"GAME_ID", "GAME_DATE_DT", "TEAM_ABBREVIATION", "PLAYER_KEY", "MIN"}.issubset(logs.columns):
+        return pd.Series(0.0, index=logs.index)
+
+    team_game_players: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
+    team_schedule: dict[str, list[tuple[pd.Timestamp, str]]] = defaultdict(list)
+
+    seen_tg = set()
+    for r in logs[["TEAM_ABBREVIATION", "GAME_DATE_DT", "GAME_ID", "PLAYER_KEY", "MIN"]].itertuples(index=False):
+        t_abbr, g_dt, g_id, p_key, p_min = r
+        if p_min > 0:
+            team_game_players[(t_abbr, g_id)][p_key] = float(p_min)
+        if (t_abbr, g_id) not in seen_tg:
+            seen_tg.add((t_abbr, g_id))
+            team_schedule[t_abbr].append((g_dt, g_id))
+
+    vac_lookup: dict[tuple[str, str], float] = {}
+    for t_abbr, sched in team_schedule.items():
+        sched.sort(key=lambda x: (x[0], x[1]))
+        history_games: list[dict[str, float]] = []
+        for _, g_id in sched:
+            active_now = set(team_game_players[(t_abbr, g_id)].keys())
+            recent = history_games[-5:]
+            vac_min = 0.0
+            if recent:
+                p_mins: dict[str, list[float]] = defaultdict(list)
+                for pg in recent:
+                    for pk, mv in pg.items():
+                        p_mins[pk].append(mv)
+                for pk, m_list in p_mins.items():
+                    if pk not in active_now and len(m_list) >= 2:
+                        avg_m = float(np.mean(m_list))
+                        if avg_m >= 15.0:
+                            vac_min += avg_m
+            vac_lookup[(t_abbr, g_id)] = min(96.0, round(vac_min, 2))
+            history_games.append(team_game_players[(t_abbr, g_id)])
+
+    return pd.Series(
+        [vac_lookup.get((t, g), 0.0) for t, g in zip(logs["TEAM_ABBREVIATION"], logs["GAME_ID"])],
+        index=logs.index,
+        dtype=float,
+    )
+
+
+def attach_stage1_min_features(
+    train_df: pd.DataFrame,
+    eval_dfs: list[pd.DataFrame],
+) -> tuple[xgb.Booster, pd.DataFrame, list[pd.DataFrame]]:
+    """Fits Stage-1 expected minutes model with 4-fold OOF predictions on train_df (zero leakage)."""
+    tr = train_df.copy().reset_index(drop=True)
+    evals = [e.copy() for e in eval_dfs]
+
+    min_params = {
+        "objective": "reg:squarederror",
+        "tree_method": "hist",
+        "max_depth": 4,
+        "learning_rate": 0.04,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 15,
+        "reg_alpha": 1.0,
+        "reg_lambda": 2.5,
+        "seed": 42,
+    }
+
+    y_min = pd.to_numeric(tr["MIN"], errors="coerce").fillna(0.0).values
+    oof_min = np.full(len(tr), np.nan, dtype=float)
+    unique_dates = np.sort(tr["GAME_DATE_DT"].dropna().unique())
+    if len(unique_dates) >= 8:
+        date_folds = np.array_split(unique_dates, 4)
+        for f_dates in date_folds:
+            val_mask = tr["GAME_DATE_DT"].isin(f_dates).values
+            fit_mask = ~val_mask
+            if fit_mask.sum() < 100 or val_mask.sum() == 0:
+                continue
+            d_fit = xgb.DMatrix(tr.loc[fit_mask, MIN_FEATURE_COLUMNS], label=y_min[fit_mask], feature_names=MIN_FEATURE_COLUMNS)
+            d_val = xgb.DMatrix(tr.loc[val_mask, MIN_FEATURE_COLUMNS], feature_names=MIN_FEATURE_COLUMNS)
+            bst_f = xgb.train(min_params, d_fit, num_boost_round=105, verbose_eval=False)
+            oof_min[val_mask] = np.clip(bst_f.predict(d_val), 4.0, 44.0)
+
+    fallback_tr = np.clip(0.55 * tr["MIN_L5"].values + 0.45 * tr["MIN_L10"].values, 4.0, 44.0)
+    tr["MIN_HAT"] = np.where(np.isfinite(oof_min), oof_min, fallback_tr)
+
+    d_full_min = xgb.DMatrix(tr[MIN_FEATURE_COLUMNS], label=y_min, feature_names=MIN_FEATURE_COLUMNS)
+    min_bst = xgb.train(min_params, d_full_min, num_boost_round=105, verbose_eval=False)
+
+    for e_df in evals:
+        if not e_df.empty:
+            d_e = xgb.DMatrix(e_df[MIN_FEATURE_COLUMNS], feature_names=MIN_FEATURE_COLUMNS)
+            e_df["MIN_HAT"] = np.clip(min_bst.predict(d_e), 4.0, 44.0)
+        else:
+            e_df["MIN_HAT"] = 0.0
+
+    for frame in [tr] + evals:
+        for mkt in ("PTS", "REB", "AST", "FG3M"):
+            frame[f"{mkt}_RXM_PROJ"] = frame[f"{mkt}_PM_PIT"] * frame["MIN_HAT"]
+
+    return min_bst, tr, evals
 
 
 def build_training_matrix() -> pd.DataFrame:
@@ -90,13 +226,15 @@ def build_training_matrix() -> pd.DataFrame:
     name_col = "PLAYER_NAME_CLEAN" if "PLAYER_NAME_CLEAN" in logs.columns else "PLAYER_NAME"
     logs["PLAYER_KEY"] = logs[name_col].apply(normalize_name)
     logs["GAME_DATE_DT"] = pd.to_datetime(logs["GAME_DATE"], errors="coerce")
+    logs["GAME_DATE_ISO"] = logs["GAME_DATE_DT"].dt.strftime("%Y-%m-%d")
     logs = (
         logs.dropna(subset=["PLAYER_KEY", "GAME_DATE_DT"])
         .sort_values(["PLAYER_KEY", "GAME_DATE_DT", "GAME_ID"])
         .reset_index(drop=True)
     )
 
-    for col in ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FTA", "OREB", "TOV", "IS_HOME"]:
+    num_cols = ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FG3A", "FTA", "OREB", "DREB", "TOV", "PF", "IS_HOME"]
+    for col in num_cols:
         if col in logs.columns:
             logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(0.0)
         else:
@@ -108,36 +246,58 @@ def build_training_matrix() -> pd.DataFrame:
     if "OPP_ABBR" in logs.columns:
         logs["OPP_ABBR"] = logs["OPP_ABBR"].astype(str).str.strip().str.upper()
 
-    # Point-in-time team box totals & leak-free opponent ratings (Empirical Bayes k=5 prior)
+    # Leak-free missing rotation teammate minutes (strictly prior 5 team games)
+    logs["TEAM_VACATED_MIN_PIT"] = _compute_team_vacated_minutes_pit(logs)
+
+    if PBP_GAME_PATH.exists():
+        pbp_g = pd.read_csv(PBP_GAME_PATH, encoding="utf-8-sig", low_memory=False)
+        pbp_g.columns = [str(c).strip().upper() for c in pbp_g.columns]
+        if {"GAME_DATE", "PLAYER_NAME"}.issubset(pbp_g.columns):
+            pbp_g["PLAYER_KEY"] = pbp_g["PLAYER_NAME"].apply(normalize_name)
+            pbp_g["GAME_DATE_ISO"] = pd.to_datetime(pbp_g["GAME_DATE"], errors="coerce").dt.strftime("%Y-%m-%d")
+            keep = [c for c in ["GAME_DATE_ISO", "PLAYER_KEY", "PBP_OBS", "EARLY_FOUL_TROUBLE", "Q4_SHOTS", "TOT_SHOTS"] if c in pbp_g.columns]
+            pbp_dedup = pbp_g[keep].drop_duplicates(subset=["GAME_DATE_ISO", "PLAYER_KEY"], keep="last")
+            logs = logs.merge(pbp_dedup, on=["GAME_DATE_ISO", "PLAYER_KEY"], how="left")
+
+    for p_col in ("PBP_OBS", "EARLY_FOUL_TROUBLE", "Q4_SHOTS", "TOT_SHOTS"):
+        if p_col not in logs.columns:
+            logs[p_col] = 0.0
+        else:
+            logs[p_col] = pd.to_numeric(logs[p_col], errors="coerce").fillna(0.0)
+
     if {"GAME_ID", "TEAM_ABBREVIATION", "OPP_ABBR"}.issubset(logs.columns):
         tg = (
             logs.groupby(["GAME_ID", "GAME_DATE_DT", "TEAM_ABBREVIATION", "OPP_ABBR"], as_index=False)
             .agg(
                 TM_MIN=("MIN", "sum"),
                 TM_PTS=("PTS", "sum"),
+                TM_FGM=("FGM", "sum"),
                 TM_FGA=("FGA", "sum"),
                 TM_FTA=("FTA", "sum"),
                 TM_OREB=("OREB", "sum"),
+                TM_DREB=("DREB", "sum"),
                 TM_REB=("REB", "sum"),
+                TM_AST=("AST", "sum"),
+                TM_FG3M=("FG3M", "sum"),
                 TM_TOV=("TOV", "sum"),
             )
         )
         tg["TM_USG_DENOM"] = tg["TM_FGA"] + 0.44 * tg["TM_FTA"] + tg["TM_TOV"]
         tg["TM_POSS"] = np.maximum(1.0, tg["TM_FGA"] + 0.44 * tg["TM_FTA"] - tg["TM_OREB"] + tg["TM_TOV"])
-        tg_opp = tg[["GAME_ID", "TEAM_ABBREVIATION", "TM_PTS", "TM_POSS", "TM_REB"]].rename(
+        tg_opp = tg[
+            ["GAME_ID", "TEAM_ABBREVIATION", "TM_PTS", "TM_POSS", "TM_REB", "TM_AST", "TM_FG3M"]
+        ].rename(
             columns={
                 "TEAM_ABBREVIATION": "OPP_ABBR",
                 "TM_PTS": "OPP_PTS_G",
                 "TM_POSS": "OPP_POSS_G",
                 "TM_REB": "OPP_REB_G",
+                "TM_AST": "OPP_AST_G",
+                "TM_FG3M": "OPP_FG3M_G",
             }
         )
         tg = tg.merge(tg_opp, on=["GAME_ID", "OPP_ABBR"], how="left")
-        tg["GAME_POSS"] = np.where(
-            pd.notna(tg["OPP_POSS_G"]),
-            0.5 * (tg["TM_POSS"] + tg["OPP_POSS_G"]),
-            tg["TM_POSS"],
-        )
+        tg["GAME_POSS"] = np.where(pd.notna(tg["OPP_POSS_G"]), 0.5 * (tg["TM_POSS"] + tg["OPP_POSS_G"]), tg["TM_POSS"])
         tg["GAME_MIN"] = np.clip(tg["TM_MIN"] / 5.0, 48.0, 73.0)
         tg["GAME_PACE"] = tg["GAME_POSS"] * (48.0 / tg["GAME_MIN"])
         tg["GAME_DEF_RTG"] = 100.0 * (tg["OPP_PTS_G"].fillna(tg["TM_PTS"]) / np.maximum(1.0, tg["GAME_POSS"]))
@@ -150,6 +310,10 @@ def build_training_matrix() -> pd.DataFrame:
             ("GAME_DEF_RTG", 112.0, "PIT_DEF_RATING"),
             ("GAME_PACE", 99.0, "PIT_PACE"),
             ("GAME_REB_PCT", 0.50, "PIT_REB_PCT"),
+            ("OPP_PTS_G", 113.5, "PIT_PTS_ALLOWED_PG"),
+            ("OPP_REB_G", 44.0, "PIT_REB_ALLOWED_PG"),
+            ("OPP_AST_G", 26.0, "PIT_AST_ALLOWED_PG"),
+            ("OPP_FG3M_G", 13.0, "PIT_FG3M_ALLOWED_PG"),
         ]:
             prior_sum = (
                 tg.groupby("TEAM_ABBREVIATION", sort=False)[g_col]
@@ -159,28 +323,39 @@ def build_training_matrix() -> pd.DataFrame:
             tg[out_col] = (prior_sum + eb_k * prior_mu) / (t_gp_prior + eb_k)
 
         logs = logs.merge(
-            tg[["GAME_ID", "TEAM_ABBREVIATION", "TM_MIN", "TM_USG_DENOM"]].drop_duplicates(
+            tg[["GAME_ID", "TEAM_ABBREVIATION", "TM_MIN", "TM_USG_DENOM", "TM_FGM", "TM_DREB", "TM_REB", "PIT_PACE"]].drop_duplicates(
                 ["GAME_ID", "TEAM_ABBREVIATION"]
             ),
             on=["GAME_ID", "TEAM_ABBREVIATION"],
             how="left",
         )
-        opp_pit = tg[["GAME_ID", "TEAM_ABBREVIATION", "PIT_DEF_RATING", "PIT_PACE", "PIT_REB_PCT"]].rename(
+        opp_pit = tg[
+            [
+                "GAME_ID",
+                "TEAM_ABBREVIATION",
+                "PIT_DEF_RATING",
+                "PIT_PACE",
+                "PIT_REB_PCT",
+                "PIT_PTS_ALLOWED_PG",
+                "PIT_REB_ALLOWED_PG",
+                "PIT_AST_ALLOWED_PG",
+                "PIT_FG3M_ALLOWED_PG",
+            ]
+        ].rename(
             columns={
                 "TEAM_ABBREVIATION": "OPP_ABBR",
                 "PIT_DEF_RATING": "OPP_DEF_RATING",
                 "PIT_PACE": "OPP_PACE",
                 "PIT_REB_PCT": "OPP_REB_PCT",
+                "PIT_PTS_ALLOWED_PG": "OPP_PTS_ALLOWED_PG",
+                "PIT_REB_ALLOWED_PG": "OPP_REB_ALLOWED_PG",
+                "PIT_AST_ALLOWED_PG": "OPP_AST_ALLOWED_PG",
+                "PIT_FG3M_ALLOWED_PG": "OPP_FG3M_ALLOWED_PG",
             }
         )
-        logs = logs.merge(
-            opp_pit.drop_duplicates(["GAME_ID", "OPP_ABBR"]),
-            on=["GAME_ID", "OPP_ABBR"],
-            how="left",
-        )
+        logs = logs.merge(opp_pit.drop_duplicates(["GAME_ID", "OPP_ABBR"]), on=["GAME_ID", "OPP_ABBR"], how="left")
         logs = logs.sort_values(["PLAYER_KEY", "GAME_DATE_DT", "GAME_ID"]).reset_index(drop=True)
 
-    # Strictly prior-game shifted features (zero target leakage)
     grp = logs.groupby("PLAYER_KEY", sort=False)
     logs["GP_PRIOR"] = grp.cumcount().astype(float)
     logs["REST_DAYS"] = grp["GAME_DATE_DT"].diff().dt.days.fillna(3.0).clip(1.0, 7.0)
@@ -194,49 +369,101 @@ def build_training_matrix() -> pd.DataFrame:
         logs[f"{stat}_STD10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=2).std(ddof=1))
         logs[f"{stat}_SEASON"] = s_grp.transform(lambda s: s.expanding(min_periods=1).mean())
 
-    # Exact leak-free NBA USG% formula using team-game denominator (zero train/serve skew vs USG_PCT_ADVANCED)
+    for stat in ["FGA", "FG3A"]:
+        shifted = grp[stat].shift(1)
+        s_grp = shifted.groupby(logs["PLAYER_KEY"], sort=False)
+        logs[f"{stat}_L5"] = s_grp.transform(lambda s: s.rolling(5, min_periods=1).mean())
+        logs[f"{stat}_L10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=1).mean())
+
+    for stat in ["FTA", "OREB", "DREB", "TOV", "PF"]:
+        shifted = grp[stat].shift(1)
+        s_grp = shifted.groupby(logs["PLAYER_KEY"], sort=False)
+        logs[f"{stat}_L10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=1).mean())
+
     logs["_POSS_USED"] = logs["FGA"] + 0.44 * logs["FTA"] + logs["TOV"]
     logs["_TM_MIN_5"] = pd.to_numeric(logs.get("TM_MIN", 240.0), errors="coerce").fillna(240.0) / 5.0
     logs["_TM_USG_DENOM"] = pd.to_numeric(logs.get("TM_USG_DENOM", 111.5), errors="coerce").fillna(111.5)
+    logs["_TM_FGM"] = pd.to_numeric(logs.get("TM_FGM", 41.0), errors="coerce").fillna(41.0)
+    logs["_TM_DREB"] = pd.to_numeric(logs.get("TM_DREB", 33.0), errors="coerce").fillna(33.0)
+    logs["_TM_REB"] = pd.to_numeric(logs.get("TM_REB", 44.0), errors="coerce").fillna(44.0)
     grp = logs.groupby("PLAYER_KEY", sort=False)
-    poss_sea = grp["_POSS_USED"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    min_sea = grp["MIN"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    tm_min5_sea = grp["_TM_MIN_5"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    tm_usg_sea = grp["_TM_USG_DENOM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
+
+    def _prior_exp_sum(col_name: str) -> pd.Series:
+        return grp[col_name].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum()).fillna(0.0)
+
+    poss_sea = _prior_exp_sum("_POSS_USED")
+    min_sea = _prior_exp_sum("MIN")
+    tm_min5_sea = _prior_exp_sum("_TM_MIN_5")
+    tm_usg_sea = _prior_exp_sum("_TM_USG_DENOM")
     pit_usg = np.where((min_sea > 5.0) & (tm_usg_sea > 10.0), (poss_sea * tm_min5_sea) / (min_sea * tm_usg_sea), np.nan)
     logs["PIT_USG_PROXY"] = np.clip(pit_usg, 0.05, 0.45)
 
-    # Prior L5 vs season eFG% delta
+    fta_sea = _prior_exp_sum("FTA")
+    fta_per36 = np.where(min_sea > 10.0, 36.0 * (fta_sea / min_sea), np.nan)
+    logs["PIT_WHISTLE_PROXY"] = np.round(np.clip(0.88 + 0.024 * fta_per36, 0.85, 1.15), 3)
+
+    pts_prior = _prior_exp_sum("PTS")
+    reb_prior = _prior_exp_sum("REB")
+    ast_prior = _prior_exp_sum("AST")
+    fg3m_prior = _prior_exp_sum("FG3M")
+    fg3a_prior = _prior_exp_sum("FG3A")
+    fga_prior = _prior_exp_sum("FGA")
+    dreb_prior = _prior_exp_sum("DREB")
+    tm_dreb_prior = _prior_exp_sum("_TM_DREB")
+    tm_reb_prior = _prior_exp_sum("_TM_REB")
+    tm_fgm_prior = _prior_exp_sum("_TM_FGM")
+    pbp_obs_prior = _prior_exp_sum("PBP_OBS")
+    ef_prior = _prior_exp_sum("EARLY_FOUL_TROUBLE")
+    q4_shots_prior = _prior_exp_sum("Q4_SHOTS")
+    tot_shots_prior = _prior_exp_sum("TOT_SHOTS")
+
+    # Empirical Bayes per-minute rates (k=120 prior minutes)
+    logs["PTS_PM_PIT"] = (pts_prior + 120.0 * 0.460) / (min_sea + 120.0)
+    logs["REB_PM_PIT"] = (reb_prior + 120.0 * 0.180) / (min_sea + 120.0)
+    logs["AST_PM_PIT"] = (ast_prior + 120.0 * 0.110) / (min_sea + 120.0)
+    logs["FG3M_PM_PIT"] = (fg3m_prior + 120.0 * 0.055) / (min_sea + 120.0)
+
+    logs["FG3_PCT_PIT"] = (fg3m_prior + 20.0 * 0.36) / (fg3a_prior + 20.0)
+    logs["FG3A_RATE_PIT"] = (fg3a_prior + 10.0 * 0.38) / (fga_prior + 10.0)
+    logs["FTA_RATE_PIT"] = (fta_sea + 10.0 * 0.24) / (fga_prior + 10.0)
+    logs["DREB_SHARE_PIT"] = (dreb_prior + 20.0) / (tm_dreb_prior + 165.0)
+    logs["REB_SHARE_PIT"] = (reb_prior + 26.0) / (tm_reb_prior + 220.0)
+    logs["AST_SHARE_PIT"] = (ast_prior + 15.0) / (tm_fgm_prior + 205.0)
+    logs["EARLY_FOUL_RATE_PIT"] = (ef_prior + 10.0 * 0.060) / (pbp_obs_prior + 10.0)
+    logs["Q4_SHOT_SHARE_PIT"] = (q4_shots_prior + 20.0 * 0.240) / (tot_shots_prior + 20.0)
+
     fgm_l5 = grp["FGM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
     fg3m_l5 = grp["FG3M"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
     fga_l5 = grp["FGA"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.rolling(5, min_periods=1).sum())
     efg_l5 = np.where(fga_l5 > 0, (fgm_l5 + 0.5 * fg3m_l5) / fga_l5, 0.52)
 
-    fgm_sea = grp["FGM"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    fg3m_sea = grp["FG3M"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    fga_sea = grp["FGA"].shift(1).groupby(logs["PLAYER_KEY"], sort=False).transform(lambda s: s.expanding(min_periods=1).sum())
-    efg_sea = np.where(fga_sea > 0, (fgm_sea + 0.5 * fg3m_sea) / fga_sea, 0.52)
+    fgm_sea = _prior_exp_sum("FGM")
+    efg_sea = np.where(fga_prior > 0, (fgm_sea + 0.5 * fg3m_prior) / fga_prior, 0.52)
     logs["EFG_DELTA_L5"] = efg_l5 - efg_sea
 
+    logs["MIN_STD10"] = logs["MIN_STD10"].fillna(4.5)
     for stat, fallback in [("PTS", 3.5), ("REB", 2.25), ("AST", 1.75), ("FG3M", 0.95)]:
         logs[f"{stat}_STD10"] = logs[f"{stat}_STD10"].fillna(np.maximum(fallback, logs[f"{stat}_SEASON"] * 0.28))
 
-    # Merge player tracking profile features from QUANTUM_STABILIZED_INTEL.csv
     if INTEL_PATH.exists():
         intel = pd.read_csv(INTEL_PATH, encoding="utf-8-sig")
         intel.columns = [str(c).strip().upper() for c in intel.columns]
         intel["PLAYER_KEY"] = intel["PLAYER_NAME"].apply(normalize_name)
-        profile_cols = ["PLAYER_KEY", "USG_PCT_STABLE", "PACE_STABLE", "KINETIC_RATIO", "FDI", "WHISTLE_MULTIPLIER"]
+        profile_cols = ["PLAYER_KEY", "USG_PCT_STABLE", "PACE_STABLE", "KINETIC_RATIO", "WHISTLE_MULTIPLIER"]
         avail = [c for c in profile_cols if c in intel.columns]
         logs = logs.merge(intel[avail].drop_duplicates("PLAYER_KEY"), on="PLAYER_KEY", how="left")
 
-    # Prefer point-in-time exact USG% over static end-of-period USG_PCT_STABLE
     if "PIT_USG_PROXY" in logs.columns:
-        logs["USG_PCT_STABLE"] = np.where(
-            pd.notna(logs["PIT_USG_PROXY"]),
-            logs["PIT_USG_PROXY"],
-            logs.get("USG_PCT_STABLE", 0.20),
-        )
+        logs["USG_PCT_STABLE"] = np.where(pd.notna(logs["PIT_USG_PROXY"]), logs["PIT_USG_PROXY"], logs.get("USG_PCT_STABLE", 0.20))
+    if "PIT_PACE" in logs.columns:
+        logs["PACE_STABLE"] = np.where(pd.notna(logs["PIT_PACE"]), logs["PIT_PACE"], logs.get("PACE_STABLE", 99.0))
+    if "PIT_WHISTLE_PROXY" in logs.columns:
+        logs["WHISTLE_MULTIPLIER"] = np.where(pd.notna(logs["PIT_WHISTLE_PROXY"]), logs["PIT_WHISTLE_PROXY"], logs.get("WHISTLE_MULTIPLIER", 0.98))
+
+    logs = logs.copy()
+    kr = pd.to_numeric(logs.get("KINETIC_RATIO", 0.85), errors="coerce").fillna(0.85)
+    usg_pit = pd.to_numeric(logs.get("USG_PCT_STABLE", 0.20), errors="coerce").fillna(0.20)
+    logs["FDI"] = np.round(kr * (1.0 - usg_pit), 3)
 
     defaults = {
         "USG_PCT_STABLE": 0.20,
@@ -244,9 +471,16 @@ def build_training_matrix() -> pd.DataFrame:
         "KINETIC_RATIO": 0.85,
         "FDI": 0.68,
         "WHISTLE_MULTIPLIER": 0.98,
+        "EARLY_FOUL_RATE_PIT": 0.060,
+        "Q4_SHOT_SHARE_PIT": 0.240,
         "OPP_DEF_RATING": 112.0,
         "OPP_PACE": 99.0,
         "OPP_REB_PCT": 0.50,
+        "OPP_PTS_ALLOWED_PG": 113.5,
+        "OPP_REB_ALLOWED_PG": 44.0,
+        "OPP_AST_ALLOWED_PG": 26.0,
+        "OPP_FG3M_ALLOWED_PG": 13.0,
+        "TEAM_VACATED_MIN_PIT": 0.0,
     }
     for col, val in defaults.items():
         if col not in logs.columns:
@@ -255,37 +489,72 @@ def build_training_matrix() -> pd.DataFrame:
             logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(val)
 
     trainable = logs[logs["GP_PRIOR"] >= 3.0].copy()
-    for col in FEATURE_COLUMNS:
+    base_feats = [c for c in FEATURE_COLUMNS if c not in {"MIN_HAT", "PTS_RXM_PROJ", "REB_RXM_PROJ", "AST_RXM_PROJ", "FG3M_RXM_PROJ"}]
+    for col in base_feats:
         trainable[col] = pd.to_numeric(trainable[col], errors="coerce").fillna(0.0)
 
     return trainable
 
 
+def _chronological_three_way_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    unique_dates = np.sort(df["GAME_DATE_DT"].dropna().unique())
+    if len(unique_dates) >= 10:
+        es_idx = max(1, int(len(unique_dates) * 0.72))
+        cal_idx = max(es_idx + 1, int(len(unique_dates) * 0.86))
+        if cal_idx < len(unique_dates):
+            es_cut = unique_dates[es_idx]
+            cal_cut = unique_dates[cal_idx]
+            tr = df[df["GAME_DATE_DT"] < es_cut]
+            es = df[(df["GAME_DATE_DT"] >= es_cut) & (df["GAME_DATE_DT"] < cal_cut)]
+            cal = df[df["GAME_DATE_DT"] >= cal_cut]
+            if not tr.empty and not es.empty and not cal.empty:
+                return tr, es, cal
+
+    ordered = df.sort_values(["GAME_DATE_DT", "GAME_ID"]).reset_index(drop=True)
+    n = len(ordered)
+    i1 = max(1, int(n * 0.72))
+    i2 = max(i1 + 1, int(n * 0.86))
+    return ordered.iloc[:i1], ordered.iloc[i1:i2], ordered.iloc[i2:]
+
+
 def train_quantile_models() -> None:
-    print("=" * 78)
-    print("NBA LOGIC ENGINE — GAME-LEVEL QUANTILE XGBOOST TRAINER (V3.1)")
-    print("=" * 78)
+    print("=" * 88)
+    print("NBA LOGIC ENGINE -- TWO-STAGE MINUTES + QUANTILE XGBOOST TRAINER (V3.6)")
+    print("=" * 88)
 
     if not XGB_AVAILABLE:
         raise RuntimeError("xgboost is not installed in the active Python environment.")
 
     df = build_training_matrix()
-    cutoff = df["GAME_DATE_DT"].max() - pd.Timedelta(days=10)
-    train_split = df[df["GAME_DATE_DT"] <= cutoff]
-    val_split = df[df["GAME_DATE_DT"] > cutoff]
-    print(f"[+] Trainable player-game rows: {len(df):,} (Train: {len(train_split):,}, Val: {len(val_split):,})")
+    train_raw, es_raw, cal_raw = _chronological_three_way_split(df)
+    print(
+        f"[+] Trainable player-game rows: {len(df):,} "
+        f"(Train: {len(train_raw):,}, ES-Val: {len(es_raw):,}, Conformal-Cal: {len(cal_raw):,})"
+    )
 
+    # Stage 1: Fit OOF Minutes model on train_raw; predict strictly out-of-sample on es_raw and cal_raw
+    _, train_split, [es_split, cal_split] = attach_stage1_min_features(train_raw, [es_raw, cal_raw])
+    min_cal_mae = float(np.mean(np.abs(pd.to_numeric(cal_split["MIN"], errors="coerce").fillna(0.0).values - cal_split["MIN_HAT"].values)))
+    print(f"[+] Stage-1 MIN Brain (16f): Out-of-Sample Cal MAE = {min_cal_mae:.2f} min")
+
+    # Refit final Stage-1 MIN brain on full dataset with OOF MIN_HAT for full Stage-2 training
+    final_min_bst, df_full_s2, _ = attach_stage1_min_features(df, [])
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    min_out = MODELS_DIR / "omega_actual_min_brain.json"
+    final_min_bst.save_model(str(min_out))
+
     alpha_arr = np.array(QUANTILES, dtype=float)
-    metrics_summary = {}
+    metrics_summary = {"MIN": {"n_features": len(MIN_FEATURE_COLUMNS), "val_mae": round(min_cal_mae, 3)}}
 
     for market in ["PTS", "AST", "REB", "FG3M"]:
+        m_feats = MARKET_FEATURE_COLUMNS[market]
         y_tr = pd.to_numeric(train_split[market], errors="coerce").fillna(0.0)
-        y_va = pd.to_numeric(val_split[market], errors="coerce").fillna(0.0)
-        y_full = pd.to_numeric(df[market], errors="coerce").fillna(0.0)
+        y_es = pd.to_numeric(es_split[market], errors="coerce").fillna(0.0)
+        y_cal = pd.to_numeric(cal_split[market], errors="coerce").fillna(0.0)
+        y_full = pd.to_numeric(df_full_s2[market], errors="coerce").fillna(0.0)
 
-        dtrain = xgb.QuantileDMatrix(train_split[FEATURE_COLUMNS], y_tr)
-        dval = xgb.QuantileDMatrix(val_split[FEATURE_COLUMNS], y_va, ref=dtrain)
+        dtrain = xgb.QuantileDMatrix(train_split[m_feats], y_tr)
+        des = xgb.QuantileDMatrix(es_split[m_feats], y_es, ref=dtrain)
 
         params = {
             "objective": "reg:quantileerror",
@@ -301,44 +570,50 @@ def train_quantile_models() -> None:
             "seed": 42,
         }
 
-        val_bst = xgb.train(
+        es_bst = xgb.train(
             params,
             dtrain,
             num_boost_round=350,
-            evals=[(dtrain, "train"), (dval, "val")],
+            evals=[(dtrain, "train"), (des, "es")],
             early_stopping_rounds=25,
             verbose_eval=False,
         )
 
-        val_preds = val_bst.predict(xgb.DMatrix(val_split[FEATURE_COLUMNS], feature_names=FEATURE_COLUMNS))
+        raw_cal_preds = es_bst.predict(xgb.DMatrix(cal_split[m_feats], feature_names=m_feats))
+        cal_preds = np.sort(np.maximum(0.0, raw_cal_preds), axis=1)
         q_mid = len(QUANTILES) // 2
-        mae_q50 = float(np.mean(np.abs(y_va.values - val_preds[:, q_mid])))
-        cov_80 = float(np.mean((y_va.values >= val_preds[:, 0]) & (y_va.values <= val_preds[:, -1])))
+        mae_q50 = float(np.mean(np.abs(y_cal.values - cal_preds[:, q_mid])))
+        cov_80 = float(np.mean((y_cal.values >= cal_preds[:, 0]) & (y_cal.values <= cal_preds[:, -1])))
 
-        # Split-conformal multiplicative dispersion calibration on held-out val_split
-        target_cov = 0.80 * (1.0 + 1.0 / (len(y_va) + 1.0))
+        target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
         disp_scale = 1.0
         cal_cov = cov_80
-        if market in ("PTS", "AST", "REB") and cov_80 < target_cov:
-            q_med_arr = val_preds[:, q_mid]
-            for s in np.linspace(1.00, 1.35, 71):
-                q_lo = np.maximum(0.0, q_med_arr + s * (val_preds[:, 0] - q_med_arr))
-                q_hi = np.maximum(0.0, q_med_arr + s * (val_preds[:, -1] - q_med_arr))
-                c_s = float(np.mean((y_va.values >= q_lo) & (y_va.values <= q_hi)))
+        if cov_80 < target_cov:
+            q_med_arr = cal_preds[:, q_mid]
+            for s in np.linspace(1.00, 1.40, 81):
+                q_lo = np.maximum(0.0, q_med_arr + s * (cal_preds[:, 0] - q_med_arr))
+                q_hi = np.maximum(0.0, q_med_arr + s * (cal_preds[:, -1] - q_med_arr))
+                c_s = float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi)))
                 disp_scale = float(s)
                 cal_cov = c_s
                 if c_s >= target_cov:
                     break
 
-        best_rounds = max(25, int(val_bst.best_iteration) + 1)
+        best_iter = getattr(es_bst, "best_iteration", 349)
+        best_rounds = max(25, int(best_iter) + 1)
 
-        dfull = xgb.QuantileDMatrix(df[FEATURE_COLUMNS], y_full)
+        dfull = xgb.QuantileDMatrix(df_full_s2[m_feats], y_full)
         final_bst = xgb.train(params, dfull, num_boost_round=best_rounds, verbose_eval=False)
 
         out_path = MODELS_DIR / f"omega_actual_{market.lower()}_brain.json"
         final_bst.save_model(str(out_path))
 
+        gains = final_bst.get_score(importance_type="gain")
+        top5 = sorted(gains.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        top5_str = ", ".join(f"{k}({v:.1f})" for k, v in top5)
+
         metrics_summary[market] = {
+            "n_features": len(m_feats),
             "best_rounds": best_rounds,
             "val_mae_q50": round(mae_q50, 3),
             "val_interval_coverage": round(cov_80, 3),
@@ -346,20 +621,22 @@ def train_quantile_models() -> None:
             "val_calibrated_coverage": round(cal_cov, 3),
         }
         print(
-            f"[+] {market}: Saved {out_path.name} | Rounds={best_rounds} | "
-            f"Val Median MAE={mae_q50:.2f} | Raw Cov={cov_80:.1%} -> Cal Cov={cal_cov:.1%} (scale={disp_scale:.3f})"
+            f"[+] {market} ({len(m_feats)}f): Rounds={best_rounds} | Cal MAE={mae_q50:.3f} | "
+            f"Cov={cov_80:.1%}->{cal_cov:.1%} (scale={disp_scale:.3f}) | Top5: {top5_str}"
         )
 
     manifest = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "model_type": "xgb_quantile_v3_1",
+        "model_type": "xgb_quantile_v3_6",
         "quantiles": QUANTILES,
         "features": FEATURE_COLUMNS,
+        "min_features": MIN_FEATURE_COLUMNS,
+        "market_features": MARKET_FEATURE_COLUMNS,
         "validation_metrics": metrics_summary,
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[+] Wrote feature contract -> {MANIFEST_PATH}")
-    print("=" * 78)
+    print(f"[+] Wrote V3.6 two-stage contract ({len(FEATURE_COLUMNS)} superset + MIN brain) -> {MANIFEST_PATH}")
+    print("=" * 88)
 
 
 if __name__ == "__main__":
