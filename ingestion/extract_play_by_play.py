@@ -19,6 +19,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests as std_requests
 from curl_cffi import requests as curl_requests
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -60,21 +61,38 @@ def discover_completed_events(session, date_list: list[datetime]) -> dict[str, d
     for dt in date_list:
         date_iso = dt.strftime("%Y-%m-%d")
         date_compact = dt.strftime("%Y%m%d")
-        try:
-            resp = session.get(ESPN_SCOREBOARD, params={"dates": date_compact}, timeout=15)
-            if resp.status_code != 200:
+        resp = None
+        last_exc: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                if attempt <= 2:
+                    resp = session.get(ESPN_SCOREBOARD, params={"dates": date_compact}, timeout=20)
+                else:
+                    resp = std_requests.get(
+                        ESPN_SCOREBOARD,
+                        params={"dates": date_compact},
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=20,
+                    )
+                if resp.status_code == 200:
+                    last_exc = None
+                    break
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(1.5 * attempt)
+        if resp is None or resp.status_code != 200:
+            if last_exc is not None:
+                print(f"[!] Scoreboard warning for {date_iso}: {last_exc}")
+            continue
+        for ev in resp.json().get("events", []):
+            status_state = ev.get("status", {}).get("type", {}).get("state", "")
+            if status_state != "post":
                 continue
-            for ev in resp.json().get("events", []):
-                status_state = ev.get("status", {}).get("type", {}).get("state", "")
-                if status_state != "post":
-                    continue
-                eid = str(ev.get("id", ""))
-                name = ev.get("shortName", eid)
-                if eid:
-                    discovered[eid] = {"date": date_iso, "matchup": name}
-            time.sleep(0.35)
-        except Exception as exc:
-            print(f"[!] Scoreboard warning for {date_iso}: {exc}")
+            eid = str(ev.get("id", ""))
+            name = ev.get("shortName", eid)
+            if eid:
+                discovered[eid] = {"date": date_iso, "matchup": name}
+        time.sleep(0.35)
     return discovered
 
 

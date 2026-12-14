@@ -118,6 +118,7 @@ def grade_date(slate_date: str) -> None:
     slate = pd.read_csv(slate_path, encoding="utf-8-sig")
     logs = pd.read_csv(LOGS_PATH, encoding="utf-8-sig", low_memory=False)
     day_logs = logs[logs["GAME_DATE"].astype(str).str.strip() == slate_date].copy()
+    slate["P_KEY"] = slate["Player"].apply(sanitize_name)
     if day_logs.empty:
         print(f"[*] No regular-season logs for {slate_date} in Forensic_Game_Logs.csv; querying ESPN box-score fallback...")
         day_logs = fetch_espn_day_boxscores(slate_date)
@@ -125,12 +126,33 @@ def grade_date(slate_date: str) -> None:
             print(f"[!] No completed box scores found for {slate_date} (Regular Season or ESPN). Run after final buzzer.")
             return
         print(f"[+] Loaded {len(day_logs)} player box-score rows from ESPN for {slate_date}.")
+    else:
+        day_logs["P_KEY"] = day_logs["PLAYER_NAME"].apply(sanitize_name)
+        matched_keys = set(day_logs["P_KEY"].unique())
+        slate_keys = set(slate["P_KEY"].unique())
+        missing_keys = slate_keys - matched_keys
+        if len(missing_keys) >= max(5, int(0.10 * len(slate_keys))):
+            print(
+                f"[*] Partial logs for {slate_date} ({len(missing_keys)}/{len(slate_keys)} slate players missing); "
+                f"querying ESPN box-score supplement..."
+            )
+            espn_logs = fetch_espn_day_boxscores(slate_date)
+            if not espn_logs.empty:
+                espn_logs["P_KEY"] = espn_logs["PLAYER_NAME"].apply(sanitize_name)
+                espn_extra = espn_logs[espn_logs["P_KEY"].isin(missing_keys)].copy()
+                if not espn_extra.empty:
+                    keep_cols = ["PLAYER_NAME", "P_KEY", "MIN", "PTS", "REB", "AST", "FG3M"]
+                    day_logs = pd.concat(
+                        [day_logs[keep_cols], espn_extra[keep_cols]],
+                        ignore_index=True,
+                    )
+                    print(f"[+] Supplemented {len(espn_extra)} missing player box-score rows from ESPN.")
 
     day_logs["MIN"] = pd.to_numeric(day_logs["MIN"], errors="coerce").fillna(0.0)
     day_logs = day_logs[day_logs["MIN"] > 0.0].copy()
-    day_logs["P_KEY"] = day_logs["PLAYER_NAME"].apply(sanitize_name)
+    if "P_KEY" not in day_logs.columns:
+        day_logs["P_KEY"] = day_logs["PLAYER_NAME"].apply(sanitize_name)
     day_logs = day_logs.drop_duplicates(subset=["P_KEY"], keep="last")
-    slate["P_KEY"] = slate["Player"].apply(sanitize_name)
 
     merged = slate.merge(day_logs[["P_KEY", "MIN", "PTS", "REB", "AST", "FG3M"]], on="P_KEY", how="inner")
     if merged.empty:
@@ -192,7 +214,8 @@ def grade_date(slate_date: str) -> None:
                     "REBOUNDS": "REB", "PLAYER_REBOUNDS": "REB", "REB": "REB",
                     "ASSISTS": "AST", "PLAYER_ASSISTS": "AST", "AST": "AST",
                     "THREES": "FG3M", "PLAYER_THREES": "FG3M", "THREES_MADE": "FG3M",
-                    "3PM": "FG3M", "3P_MADE": "FG3M", "3PT_MADE": "FG3M", "FG3M": "FG3M",
+                    "3PM": "FG3M", "3P_MADE": "FG3M", "3PT_MADE": "FG3M",
+                    "3PT_FG": "FG3M", "3P_FG": "FG3M", "3PT_FGM": "FG3M", "FG3M": "FG3M",
                 }
                 day_hist["Market"] = (
                     day_hist["Prop Type"].astype(str).str.upper().str.strip()
@@ -207,8 +230,13 @@ def grade_date(slate_date: str) -> None:
                     has_close = False
                     if not player_hist.empty:
                         hrow = player_hist.iloc[-1]
-                        if "Props_Captured_UTC" in merged.columns and pd.notna(r.get("Props_Captured_UTC")):
-                            bet_dt = pd.to_datetime(r["Props_Captured_UTC"], utc=True, errors="coerce")
+                        cap_raw = (
+                            r.get("First_Captured_UTC")
+                            if ("First_Captured_UTC" in merged.columns and pd.notna(r.get("First_Captured_UTC")))
+                            else r.get("Props_Captured_UTC")
+                        )
+                        if pd.notna(cap_raw):
+                            bet_dt = pd.to_datetime(cap_raw, utc=True, errors="coerce")
                             has_close = (
                                 pd.notna(bet_dt)
                                 and pd.notna(hrow["_cap_dt"])

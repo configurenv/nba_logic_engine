@@ -21,6 +21,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -58,10 +59,10 @@ BRAIN_PATHS = {
 MARKET_MODEL_WEIGHTS = {
     "PTS": 0.16,
     "REB": 0.18,
-    "AST": 0.15,
-    "FG3M": 0.15,
+    "AST": 0.13,
+    "FG3M": 0.08,
 }
-MAX_SHOCK_LOGIT_DIV = 1.65
+MAX_SHOCK_LOGIT_DIV = 1.25
 
 # Out-of-sample logit recalibration fallback (intercept, slope) applied before Bayesian pooling
 MARKET_LOGIT_CALIBRATION = {
@@ -70,15 +71,15 @@ MARKET_LOGIT_CALIBRATION = {
     "AST": (0.00, 0.85),
     "FG3M": (0.00, 0.82),
 }
-# Live-market residual temperature dampening (aligned across markets; AST:UNDER gated separately)
+# Live-market residual temperature dampening (aligned to Test B OOS BSS_Prior & Live 6A alpha)
 MARKET_RESIDUAL_TEMP = {
     "PTS": 0.96,
     "REB": 0.98,
-    "AST": 0.88,
-    "FG3M": 0.96,
+    "AST": 0.85,
+    "FG3M": 0.85,
 }
-MANIFEST_INTERCEPT_SHRINK = 0.35
-MANIFEST_INTERCEPT_CAP = 0.035
+MANIFEST_INTERCEPT_SHRINK = 0.65
+MANIFEST_INTERCEPT_CAP = 0.065
 
 NEUTRAL_SITE_GAMES: set[tuple[str, frozenset[str]]] = {
     ("2026-12-11", frozenset({"SAS", "BOS"})),
@@ -666,6 +667,16 @@ class UnifiedApexEngine:
             return
         slate_date = target_date or file_date or datetime.now().strftime("%Y-%m-%d")
 
+        # Guard against next-day/prior-day games stamped under wrong Game_Date across UTC midnight
+        if "Commence_Time_UTC" in props_df.columns and not props_df.empty:
+            com_utc = pd.to_datetime(props_df["Commence_Time_UTC"], utc=True, errors="coerce")
+            com_ny_date = com_utc.dt.tz_convert(ZoneInfo("America/New_York")).dt.strftime("%Y-%m-%d")
+            date_ok_mask = com_utc.isna() | (com_ny_date == slate_date)
+            dropped_xdate = int((~date_ok_mask).sum())
+            if dropped_xdate > 0:
+                print(f"[!] Filtered {dropped_xdate} cross-date prop rows whose NY tip-off date != {slate_date}.")
+            props_df = props_df[date_ok_mask].copy()
+
         print("=" * 80)
         print(f"NBA LOGIC ENGINE — QUANTILE APEX SIMULATION & NO-VIG EV ENGINE ({slate_date})")
         print("=" * 80)
@@ -904,7 +915,7 @@ class UnifiedApexEngine:
                     triggers.append(f"F09_VAC({vac_boost:.3f}x)")
 
             spread_raw = pd.to_numeric(row.get("Spread_Home"), errors="coerce")
-            if cons_books_n < 3 and pd.notna(spread_raw) and abs(float(spread_raw)) >= 12.5 and usg_pct >= 0.26:
+            if 1 <= cons_books_n < 3 and pd.notna(spread_raw) and abs(float(spread_raw)) >= 12.5 and usg_pct >= 0.26:
                 if q_vec is not None and len(q_vec) == 5:
                     q_vec = sorted([
                         max(0.0, q_vec[0] * 0.93),
@@ -964,15 +975,20 @@ class UnifiedApexEngine:
                 req_e = (self.min_ev if off["Side"] == "OVER" else (self.min_ev + 0.005)) + b2b_pen
                 u_shock_z = (off["Milestone"] - mean_val) / max(1.0, std_val)
                 u_shock_ratio = off["Milestone"] / max(0.5, mean_val)
+                under_trap = off["Side"] == "UNDER" and (
+                    (u_shock_ratio >= 1.22 and u_shock_z >= 0.55)
+                    or (u_shock_ratio >= 1.15 and u_shock_z >= 0.85)
+                    or (min_l10 < 20.0 and u_shock_z > 1.25)
+                )
+                over_trap = off["Side"] == "OVER" and (
+                    (u_shock_ratio <= 0.80 and u_shock_z <= -0.55)
+                    or (u_shock_ratio <= 0.85 and u_shock_z <= -0.85)
+                    or (min_l10 < 20.0 and u_shock_z < -1.25)
+                )
                 s_ok = (
                     off.get("Logit_Div", 0.0) <= MAX_SHOCK_LOGIT_DIV
-                    and not (
-                        off["Side"] == "UNDER"
-                        and (
-                            (u_shock_ratio >= 1.15 and u_shock_z >= 0.85)
-                            or (min_l10 < 20.0 and u_shock_z > 1.25)
-                        )
-                    )
+                    and not under_trap
+                    and not over_trap
                 )
                 p_aligned = (off["Raw_Model_Prob_%"] >= 52.0) and (off["Perf_Z_Score"] >= 0.10)
                 # Dual-market UNDER alignment: both 10-book sharp prior AND executing book must lean UNDER (>=50%)
@@ -992,17 +1008,12 @@ class UnifiedApexEngine:
                     and role_ok
                     and s_ok
                     and gp_prior >= 5.0
-                    and 48.0 <= off["Model_Prob_%"] <= 68.0
+                    and 48.0 <= off["Model_Prob_%"] <= 62.0
                     and off["EV_Edge"] <= self.max_ev
                 )
                 buy_flag = b_gate and off["EV_Edge"] >= req_e and off["EV_Return"] >= 0.020
-                lean_flag = (
-                    (not buy_flag)
-                    and b_gate
-                    and off["Overround"] <= 0.065
-                    and off["EV_Edge"] >= max(0.035, req_e)
-                    and 0.015 <= off["EV_Return"] < 0.020
-                )
+                # Retired LEAN tier (historical 2/10, BSS=-0.1009, -6.19u); demoted to PASS
+                lean_flag = False
                 if buy_flag:
                     return 2, f"BUY {off['Side']}", True, False, s_ok
                 if lean_flag:
@@ -1055,7 +1066,12 @@ class UnifiedApexEngine:
                 p_rc_c = max(1e-4, min(1.0 - 1e-4, raw_cal_over))
                 p_pr_c = max(1e-4, min(1.0 - 1e-4, prior_over))
                 logit_div = abs(math.log(p_rc_c / (1.0 - p_rc_c)) - math.log(p_pr_c / (1.0 - p_pr_c)))
-                liq_mult = 1.12 if cons_books_n < 4 else 1.00
+                if cons_books_n == 0:
+                    liq_mult = 0.85
+                elif cons_books_n < 4:
+                    liq_mult = 1.12
+                else:
+                    liq_mult = 1.00
                 base_w = MARKET_MODEL_WEIGHTS.get(market, 0.16) * liq_mult
                 model_weight = round(base_w if is_two_way else (base_w * 0.70), 4)
                 cal_over = log_odds_pool(raw_cal_over, prior_over, weight_model=model_weight)
@@ -1213,35 +1229,77 @@ class UnifiedApexEngine:
 
         df_new = pd.DataFrame(sim_records)
 
-        # Preserve earlier pre-tipoff rows for commenced games AND earliest Props_Captured_UTC for unbiased CLV
+        # Preserve earlier pre-tipoff rows for commenced games AND earliest capture timestamps for unbiased CLV
+        df_new["First_Captured_UTC"] = df_new["Props_Captured_UTC"]
         if slate_out.exists():
             df_prev = pd.read_csv(slate_out, encoding="utf-8-sig")
             if not df_prev.empty and "Matchup" in df_prev.columns:
-                df_prev["Matchup"] = df_prev["Matchup"].astype(str).str.strip().str.upper().str.replace(r"\bLA\s+CLIPPERS\b", "LOS ANGELES CLIPPERS", regex=True)
+                df_prev["Matchup"] = (
+                    df_prev["Matchup"]
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                    .str.replace(r"\bLA\s+CLIPPERS\b", "LOS ANGELES CLIPPERS", regex=True)
+                )
+                if "First_Captured_UTC" not in df_prev.columns and "Props_Captured_UTC" in df_prev.columns:
+                    df_prev["First_Captured_UTC"] = df_prev["Props_Captured_UTC"]
                 req_ts_cols = {"Matchup", "Player", "Market", "Book", "Side", "Milestone", "Odds", "Props_Captured_UTC"}
                 if req_ts_cols.issubset(df_prev.columns):
-                    prev_offer_ts = {}
+                    prev_offer_ts: dict[tuple, pd.Timestamp] = {}
+                    prev_prop_first_ts: dict[tuple, pd.Timestamp] = {}
+                    first_col = "First_Captured_UTC" if "First_Captured_UTC" in df_prev.columns else "Props_Captured_UTC"
                     for _, pr in df_prev.iterrows():
+                        m_str = str(pr["Matchup"]).strip().upper()
+                        p_str = str(pr["Player"]).strip().upper()
+                        mk_str = str(pr["Market"]).strip().upper()
                         k_off = (
-                            str(pr["Matchup"]).strip().upper(), str(pr["Player"]).strip().upper(), str(pr["Market"]).strip().upper(),
-                            str(pr["Book"]).strip().lower(), str(pr["Side"]).strip().upper(), round(_safe_float(pr["Milestone"], -999.0), 2), _safe_int(pr["Odds"], 0),
+                            m_str,
+                            p_str,
+                            mk_str,
+                            str(pr["Book"]).strip().lower(),
+                            str(pr["Side"]).strip().upper(),
+                            round(_safe_float(pr["Milestone"], -999.0), 2),
+                            _safe_int(pr["Odds"], 0),
                         )
+                        k_prop = (m_str, p_str, mk_str)
                         ts_dt = pd.to_datetime(pr["Props_Captured_UTC"], utc=True, errors="coerce")
+                        first_dt = pd.to_datetime(pr[first_col], utc=True, errors="coerce")
+                        if pd.isna(first_dt):
+                            first_dt = ts_dt
                         if pd.notna(ts_dt):
                             if k_off not in prev_offer_ts or ts_dt < prev_offer_ts[k_off]:
                                 prev_offer_ts[k_off] = ts_dt
-                    resolved_ts = []
+                        if pd.notna(first_dt):
+                            if k_prop not in prev_prop_first_ts or first_dt < prev_prop_first_ts[k_prop]:
+                                prev_prop_first_ts[k_prop] = first_dt
+
+                    resolved_offer_ts = []
+                    resolved_first_ts = []
                     for _, r in df_new.iterrows():
+                        m_str = str(r["Matchup"]).strip().upper()
+                        p_str = str(r["Player"]).strip().upper()
+                        mk_str = str(r["Market"]).strip().upper()
                         k_off = (
-                            str(r["Matchup"]).strip().upper(), str(r["Player"]).strip().upper(), str(r["Market"]).strip().upper(),
-                            str(r["Book"]).strip().lower(), str(r["Side"]).strip().upper(), round(_safe_float(r["Milestone"], -999.0), 2), _safe_int(r["Odds"], 0),
+                            m_str,
+                            p_str,
+                            mk_str,
+                            str(r["Book"]).strip().lower(),
+                            str(r["Side"]).strip().upper(),
+                            round(_safe_float(r["Milestone"], -999.0), 2),
+                            _safe_int(r["Odds"], 0),
                         )
+                        k_prop = (m_str, p_str, mk_str)
                         cur_dt = pd.to_datetime(r["Props_Captured_UTC"], utc=True, errors="coerce")
                         if k_off in prev_offer_ts and pd.notna(cur_dt):
-                            resolved_ts.append(min(cur_dt, prev_offer_ts[k_off]).isoformat())
+                            resolved_offer_ts.append(min(cur_dt, prev_offer_ts[k_off]).isoformat())
                         else:
-                            resolved_ts.append(str(r["Props_Captured_UTC"]))
-                    df_new["Props_Captured_UTC"] = resolved_ts
+                            resolved_offer_ts.append(str(r["Props_Captured_UTC"]))
+                        if k_prop in prev_prop_first_ts and pd.notna(cur_dt):
+                            resolved_first_ts.append(min(cur_dt, prev_prop_first_ts[k_prop]).isoformat())
+                        else:
+                            resolved_first_ts.append(str(r["Props_Captured_UTC"]))
+                    df_new["Props_Captured_UTC"] = resolved_offer_ts
+                    df_new["First_Captured_UTC"] = resolved_first_ts
                 active_matchups = set(df_new["Matchup"].unique())
                 df_locked = df_prev[~df_prev["Matchup"].isin(active_matchups)]
                 df_all = pd.concat([df_locked, df_new], ignore_index=True)

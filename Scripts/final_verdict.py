@@ -158,7 +158,7 @@ def main() -> None:
             ev = p_mod * dec - 1.0
             hc_ev = (p_mod - args.haircut) * dec - 1.0
             under_ok = (side != "UNDER") or (min(p_pri, p_bk_nv) >= 0.500) or has_min_cap
-            if not (clean_base and under_ok and p_raw >= 0.55 and 0.48 <= p_mod <= 0.68):
+            if not (clean_base and under_ok and p_raw >= 0.55 and 0.48 <= p_mod <= 0.62):
                 continue
             rec = {
                 "Matchup": r["Matchup"], "Player": r["Player"], "Mkt": mkt, "Side": side,

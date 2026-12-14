@@ -175,7 +175,7 @@ def main() -> None:
                 (~is_buy_s)
                 & under_ok
                 & (pd.to_numeric(slate.get("MIN_HAT", slate.get("MIN_L10", 0)), errors="coerce").fillna(0) >= 20.0)
-                & (slate["Model_Prob_%"].between(48.0, 68.0))
+                & (slate["Model_Prob_%"].between(48.0, 62.0))
                 & (~slate["Triggers"].astype(str).str.contains("MKT_SHOCK_TRAP|GTD", regex=True))
                 & (slate.get("Raw_Model_Prob_%", slate["Model_Prob_%"]) >= 60.0)
                 & (slate["EV_Return"] >= -0.005)
@@ -192,7 +192,7 @@ def main() -> None:
                 (~is_buy)
                 & under_ok
                 & (pd.to_numeric(slate.get("MIN_HAT", slate.get("MIN_L10", 0)), errors="coerce").fillna(0) >= 20.0)
-                & (slate["Model_Prob_%"].between(48.0, 68.0))
+                & (slate["Model_Prob_%"].between(48.0, 62.0))
                 & (~slate["Triggers"].astype(str).str.contains("MKT_SHOCK_TRAP|GTD", regex=True))
                 & (slate.get("Raw_Model_Prob_%", slate["Model_Prob_%"]) >= 60.0)
                 & (slate["EV_Return"] >= -0.005)
@@ -227,6 +227,9 @@ def main() -> None:
     print("=" * 116)
     pcols = ["Action", "Grade", "Player", "Market", "Side", "Book", "Line", "Odds", "Base_P%", "Min_P%", "Spread", "Worst_Regime", "EV_Ret%"]
     print(sdf[pcols].to_string(index=False))
+    legs_csv = SIM_DIR / f"RESILIENT_LEGS_{args.date}.csv"
+    sdf[pcols].to_csv(legs_csv, index=False, encoding="utf-8-sig")
+    print(f"[+] Saved per-leg resilience table -> {legs_csv}")
 
     grade_ok = sdf[sdf["Grade"].isin(["A+", "A", "B"])].copy()
     book_pools = (

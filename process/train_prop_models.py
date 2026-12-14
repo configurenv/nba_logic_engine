@@ -163,6 +163,81 @@ def _compute_team_vacated_minutes_pit(logs: pd.DataFrame) -> pd.Series:
     )
 
 
+def compute_rotation_sample_weights(df: pd.DataFrame) -> np.ndarray:
+    """Leak-free importance weights prioritizing prop-eligible rotation rows (max(MIN_L5, MIN_L10) >= 16, GP >= 5)."""
+    min_l5 = pd.to_numeric(df["MIN_L5"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    min_l10 = pd.to_numeric(df["MIN_L10"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    gp = pd.to_numeric(df.get("GP_PRIOR", 0.0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    min_peak = np.maximum(min_l5, min_l10)
+    return np.where(
+        (min_peak >= 16.0) & (gp >= 5.0),
+        1.0,
+        np.where(min_peak >= 12.0, 0.50, 0.20),
+    )
+
+
+def get_market_xgb_params(market: str) -> dict:
+    """Per-market quantile XGBoost regularization calibrated to target discreteness."""
+    base = {
+        "objective": "reg:quantileerror",
+        "tree_method": "hist",
+        "quantile_alpha": np.array(QUANTILES, dtype=float),
+        "max_depth": 4,
+        "learning_rate": 0.04,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 15,
+        "reg_alpha": 1.0,
+        "reg_lambda": 2.0,
+        "seed": 42,
+    }
+    overrides = {
+        "FG3M": {"max_depth": 3, "min_child_weight": 25, "colsample_bytree": 0.75, "reg_alpha": 1.5, "reg_lambda": 4.0},
+        "AST": {"max_depth": 4, "min_child_weight": 20, "colsample_bytree": 0.75, "reg_alpha": 1.5, "reg_lambda": 3.0},
+        "REB": {"max_depth": 4, "min_child_weight": 18, "reg_lambda": 2.5},
+    }
+    base.update(overrides.get(market, {}))
+    return base
+
+
+def calibrate_conformal_dispersion(
+    cal_df: pd.DataFrame,
+    cal_preds: np.ndarray,
+    market: str,
+) -> tuple[float, float, float]:
+    """Calibrates 80% conformal dispersion scale strictly on prop-eligible rotation players."""
+    y_all = pd.to_numeric(cal_df[market], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    min_l5 = pd.to_numeric(cal_df["MIN_L5"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    min_l10 = pd.to_numeric(cal_df["MIN_L10"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    gp = pd.to_numeric(cal_df.get("GP_PRIOR", 10.0), errors="coerce").fillna(10.0).to_numpy(dtype=float)
+    l10 = pd.to_numeric(cal_df[f"{market}_L10"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    min_l10_floor = 0.45 if market == "FG3M" else (1.5 if market == "AST" else 1.0)
+    rot_mask = (gp >= 5.0) & (np.maximum(min_l5, min_l10) >= 16.0) & (l10 >= min_l10_floor)
+    if int(rot_mask.sum()) >= 80:
+        y_eval = y_all[rot_mask]
+        p_eval = cal_preds[rot_mask]
+    else:
+        y_eval = y_all
+        p_eval = cal_preds
+
+    q_mid = len(QUANTILES) // 2
+    cov_80 = float(np.mean((y_eval >= p_eval[:, 0]) & (y_eval <= p_eval[:, -1])))
+    target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_eval) + 1.0)))
+    disp_scale = 1.0
+    cal_cov = cov_80
+    if cov_80 < target_cov:
+        q_med = p_eval[:, q_mid]
+        for s in np.linspace(1.00, 1.40, 81):
+            q_lo = np.maximum(0.0, q_med + s * (p_eval[:, 0] - q_med))
+            q_hi = np.maximum(0.0, q_med + s * (p_eval[:, -1] - q_med))
+            c_s = float(np.mean((y_eval >= q_lo) & (y_eval <= q_hi)))
+            disp_scale = float(s)
+            cal_cov = c_s
+            if c_s >= target_cov:
+                break
+    return round(disp_scale, 3), cov_80, cal_cov
+
+
 def attach_stage1_min_features(
     train_df: pd.DataFrame,
     eval_dfs: list[pd.DataFrame],
@@ -185,6 +260,7 @@ def attach_stage1_min_features(
     }
 
     y_min = pd.to_numeric(tr["MIN"], errors="coerce").fillna(0.0).values
+    w_tr = compute_rotation_sample_weights(tr)
     oof_min = np.full(len(tr), np.nan, dtype=float)
     unique_dates = np.sort(tr["GAME_DATE_DT"].dropna().unique())
     if len(unique_dates) >= 10:
@@ -199,7 +275,12 @@ def attach_stage1_min_features(
             val_mask = tr["GAME_DATE_DT"].isin(f_dates).values
             if fit_mask.sum() < 150 or val_mask.sum() == 0:
                 continue
-            d_fit = xgb.DMatrix(tr.loc[fit_mask, MIN_FEATURE_COLUMNS], label=y_min[fit_mask], feature_names=MIN_FEATURE_COLUMNS)
+            d_fit = xgb.DMatrix(
+                tr.loc[fit_mask, MIN_FEATURE_COLUMNS],
+                label=y_min[fit_mask],
+                weight=w_tr[fit_mask],
+                feature_names=MIN_FEATURE_COLUMNS,
+            )
             d_val = xgb.DMatrix(tr.loc[val_mask, MIN_FEATURE_COLUMNS], feature_names=MIN_FEATURE_COLUMNS)
             bst_f = xgb.train(min_params, d_fit, num_boost_round=105, verbose_eval=False)
             oof_min[val_mask] = np.clip(bst_f.predict(d_val), 4.0, 44.0)
@@ -207,7 +288,7 @@ def attach_stage1_min_features(
     fallback_tr = np.clip(0.55 * tr["MIN_L5"].values + 0.45 * tr["MIN_L10"].values, 4.0, 44.0)
     tr["MIN_HAT"] = np.where(np.isfinite(oof_min), oof_min, fallback_tr)
 
-    d_full_min = xgb.DMatrix(tr[MIN_FEATURE_COLUMNS], label=y_min, feature_names=MIN_FEATURE_COLUMNS)
+    d_full_min = xgb.DMatrix(tr[MIN_FEATURE_COLUMNS], label=y_min, weight=w_tr, feature_names=MIN_FEATURE_COLUMNS)
     min_bst = xgb.train(min_params, d_full_min, num_boost_round=105, verbose_eval=False)
 
     for e_df in evals:
@@ -394,6 +475,7 @@ def build_training_matrix() -> pd.DataFrame:
     logs["_TM_FGM"] = pd.to_numeric(logs.get("TM_FGM", 41.0), errors="coerce").fillna(41.0)
     logs["_TM_DREB"] = pd.to_numeric(logs.get("TM_DREB", 33.0), errors="coerce").fillna(33.0)
     logs["_TM_REB"] = pd.to_numeric(logs.get("TM_REB", 44.0), errors="coerce").fillna(44.0)
+    logs = logs.copy()
     grp = logs.groupby("PLAYER_KEY", sort=False)
 
     def _prior_exp_sum(col_name: str) -> pd.Series:
@@ -624,8 +706,11 @@ def train_quantile_models() -> None:
 
     # Stage 1: Fit OOF Minutes model on train_raw; predict strictly out-of-sample on es_raw and cal_raw
     _, train_split, [es_split, cal_split] = attach_stage1_min_features(train_raw, [es_raw, cal_raw])
-    min_cal_mae = float(np.mean(np.abs(pd.to_numeric(cal_split["MIN"], errors="coerce").fillna(0.0).values - cal_split["MIN_HAT"].values)))
-    print(f"[+] Stage-1 MIN Brain (16f): Out-of-Sample Cal MAE = {min_cal_mae:.2f} min")
+    cal_min_err = np.abs(pd.to_numeric(cal_split["MIN"], errors="coerce").fillna(0.0).values - cal_split["MIN_HAT"].values)
+    min_cal_mae = float(np.mean(cal_min_err))
+    rot_cal_mask = (cal_split["GP_PRIOR"].values >= 5.0) & (np.maximum(cal_split["MIN_L5"].values, cal_split["MIN_L10"].values) >= 16.0)
+    min_cal_mae_rot = float(np.mean(cal_min_err[rot_cal_mask])) if rot_cal_mask.any() else min_cal_mae
+    print(f"[+] Stage-1 MIN Brain (16f): Out-of-Sample Cal MAE = {min_cal_mae:.2f} min (Rotation >=16m: {min_cal_mae_rot:.2f} min)")
 
     # Refit final Stage-1 MIN brain on full dataset with OOF MIN_HAT for full Stage-2 training
     final_min_bst, df_full_s2, _ = attach_stage1_min_features(df, [])
@@ -633,8 +718,16 @@ def train_quantile_models() -> None:
     min_out = MODELS_DIR / "omega_actual_min_brain.json"
     final_min_bst.save_model(str(min_out))
 
-    alpha_arr = np.array(QUANTILES, dtype=float)
-    metrics_summary = {"MIN": {"n_features": len(MIN_FEATURE_COLUMNS), "val_mae": round(min_cal_mae, 3)}}
+    w_tr = compute_rotation_sample_weights(train_split)
+    w_es = compute_rotation_sample_weights(es_split)
+    w_full = compute_rotation_sample_weights(df_full_s2)
+    metrics_summary = {
+        "MIN": {
+            "n_features": len(MIN_FEATURE_COLUMNS),
+            "val_mae": round(min_cal_mae, 3),
+            "val_mae_rot": round(min_cal_mae_rot, 3),
+        }
+    }
 
     for market in ["PTS", "AST", "REB", "FG3M"]:
         m_feats = MARKET_FEATURE_COLUMNS[market]
@@ -643,22 +736,10 @@ def train_quantile_models() -> None:
         y_cal = pd.to_numeric(cal_split[market], errors="coerce").fillna(0.0)
         y_full = pd.to_numeric(df_full_s2[market], errors="coerce").fillna(0.0)
 
-        dtrain = xgb.QuantileDMatrix(train_split[m_feats], y_tr)
-        des = xgb.QuantileDMatrix(es_split[m_feats], y_es, ref=dtrain)
+        dtrain = xgb.QuantileDMatrix(train_split[m_feats], y_tr, weight=w_tr)
+        des = xgb.QuantileDMatrix(es_split[m_feats], y_es, weight=w_es, ref=dtrain)
 
-        params = {
-            "objective": "reg:quantileerror",
-            "tree_method": "hist",
-            "quantile_alpha": alpha_arr,
-            "max_depth": 4,
-            "learning_rate": 0.04,
-            "subsample": 0.8,
-            "colsample_bytree": 0.8,
-            "min_child_weight": 15,
-            "reg_alpha": 1.0,
-            "reg_lambda": 2.0,
-            "seed": 42,
-        }
+        params = get_market_xgb_params(market)
 
         es_bst = xgb.train(
             params,
@@ -673,30 +754,14 @@ def train_quantile_models() -> None:
         cal_preds = np.sort(np.maximum(0.0, raw_cal_preds), axis=1)
         q_mid = len(QUANTILES) // 2
         mae_q50 = float(np.mean(np.abs(y_cal.values - cal_preds[:, q_mid])))
-        zero_lo_frac = float(np.mean(cal_preds[:, 0] <= 1e-6))
-        cov_80 = float(np.mean((y_cal.values >= cal_preds[:, 0]) & (y_cal.values <= cal_preds[:, -1])))
-        cov_hi = float(np.mean(y_cal.values <= cal_preds[:, -1]))
-
-        target_cov = min(0.95, 0.80 * (1.0 + 1.0 / (len(y_cal) + 1.0)))
-        disp_scale = 1.0
-        cal_cov = cov_80
-        if cov_80 < target_cov:
-            q_med_arr = cal_preds[:, q_mid]
-            for s in np.linspace(1.00, 1.40, 81):
-                q_lo = np.maximum(0.0, q_med_arr + s * (cal_preds[:, 0] - q_med_arr))
-                q_hi = np.maximum(0.0, q_med_arr + s * (cal_preds[:, -1] - q_med_arr))
-                c_s = float(np.mean((y_cal.values >= q_lo) & (y_cal.values <= q_hi)))
-                disp_scale = float(s)
-                cal_cov = c_s
-                if c_s >= target_cov:
-                    break
+        disp_scale, cov_80, cal_cov = calibrate_conformal_dispersion(cal_split, cal_preds, market)
 
         cal_a, cal_b, b_pre, b_post, ll_pre, ll_post = fit_platt_calibration(cal_split, cal_preds, market, disp_scale)
 
         best_iter = getattr(es_bst, "best_iteration", 349)
         best_rounds = max(25, int(best_iter) + 1)
 
-        dfull = xgb.QuantileDMatrix(df_full_s2[m_feats], y_full)
+        dfull = xgb.QuantileDMatrix(df_full_s2[m_feats], y_full, weight=w_full)
         final_bst = xgb.train(params, dfull, num_boost_round=best_rounds, verbose_eval=False)
 
         out_path = MODELS_DIR / f"omega_actual_{market.lower()}_brain.json"
