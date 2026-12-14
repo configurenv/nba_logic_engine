@@ -326,9 +326,12 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                 gp_p = float(prow["GP_PRIOR"])
                 b2b_pen = 0.010 if float(prow["IS_B2B"]) >= 0.5 else 0.0
                 fg3a_l10_p = float(prow.get("FG3A_L10", 0.0))
+                fga_l10_p = float(prow.get("FGA_L10", 0.0))
                 role_ok = (max(min_l5, min_l10) >= 16.0) and (
                     (min_l10 >= 18.0) if mkt == "REB"
-                    else ((min_l10 >= 18.0 and fg3a_l10_p >= 2.5) if mkt == "FG3M" else (usg >= 0.15))
+                    else ((min_l10 >= 18.0 and fg3a_l10_p >= 2.5) if mkt == "FG3M"
+                    else (((usg >= 0.15) or (min_l10 >= 24.0 and fga_l10_p >= 6.0)) if mkt == "PTS"
+                    else (usg >= 0.15)))
                 )
                 for side_lbl, p_mod, p_nv, am_raw in [("OVER", cal_o, fo, o_raw), ("UNDER", 1.0 - cal_o, fu, u_raw)]:
                     am = int(float(am_raw))
@@ -340,8 +343,12 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                     req_edge = (0.025 if side_lbl == "OVER" else 0.030) + b2b_pen
                     shock_z = (ms - mean_val) / max(1.0, std_val)
                     shock_ratio = ms / max(0.5, mean_val)
+                    stat_l5_p = float(prow.get(f"{mkt}_L5", 0.0))
+                    stat_l10_p = float(prow.get(f"{mkt}_L10", 0.0))
                     under_trap = side_lbl == "UNDER" and (
                         (shock_ratio >= 1.30 and shock_z >= 1.00)
+                        or (ms >= 4.5 and shock_ratio >= 1.35)
+                        or (stat_l5_p >= ms and stat_l5_p > (stat_l10_p + 0.5))
                         or (shock_z >= 1.35)
                         or (min_l10 < 20.0 and shock_z > 1.10)
                     )
@@ -354,6 +361,7 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                     ast_under_ok = not (mkt == "AST" and side_lbl == "UNDER")
                     o_buy = (
                         (raw_side_p >= 0.52) and (perf_z >= 0.10)
+                        and (p_mod >= prior_side_p - 1e-9)
                         and ((side_lbl != "UNDER") or (min(prior_side_p, p_nv) >= 0.500))
                         and ast_under_ok
                         and role_ok and shock_ok and gp_p >= 5.0

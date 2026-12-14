@@ -312,6 +312,7 @@ class UnifiedApexEngine:
         self.team_off_rating: dict[str, float] = {}
         self.scratched_keys: set[str] = set()
         self.team_vacated_usg: dict[str, float] = {}
+        self.player_vac_usg_contrib: dict[str, float] = {}
         self.team_vacated_min: dict[str, float] = {}
         self.player_vac_min_contrib: dict[str, float] = {}
         self.penalties: dict[str, float] = {}
@@ -399,9 +400,10 @@ class UnifiedApexEngine:
                         except ValueError:
                             days_out = 999
                     gp_absent = _safe_int(p_prof.get("GP_LOGS"), 0)
-                    # Strictly fresh absences (0-3 days); 4+ day absences are already baked into L5 rolling stats
-                    if t_abbr and vac_usg >= 0.22 and gp_absent >= 5 and 0 <= days_out <= 3:
+                    # Fresh absences (0-12 days, aligned with team_vacated_min before L10 absorbs star usage)
+                    if t_abbr and vac_usg >= 0.22 and gp_absent >= 5 and 0 <= days_out <= 12:
                         self.team_vacated_usg[t_abbr] = self.team_vacated_usg.get(t_abbr, 0.0) + vac_usg
+                        self.player_vac_usg_contrib[p_key] = vac_usg
                     vac_min = _safe_float(p_prof.get("MIN_L5"), _safe_float(p_prof.get("MIN_STABLE"), 0.0))
                     if t_abbr and vac_min >= 15.0 and gp_absent >= 3 and 0 <= days_out <= 12:
                         self.team_vacated_min[t_abbr] = self.team_vacated_min.get(t_abbr, 0.0) + vac_min
@@ -427,8 +429,9 @@ class UnifiedApexEngine:
                         except ValueError:
                             days_out = 999
                     gp_absent = _safe_int(p_prof.get("GP_LOGS"), 0)
-                    if t_abbr and vac_usg >= 0.22 and gp_absent >= 5 and 0 <= days_out <= 3:
+                    if t_abbr and vac_usg >= 0.22 and gp_absent >= 5 and 0 <= days_out <= 12:
                         self.team_vacated_usg[t_abbr] = self.team_vacated_usg.get(t_abbr, 0.0) + (0.65 * vac_usg)
+                        self.player_vac_usg_contrib[p_key] = 0.65 * vac_usg
                     vac_min = _safe_float(p_prof.get("MIN_L5"), _safe_float(p_prof.get("MIN_STABLE"), 0.0))
                     if t_abbr and vac_min >= 15.0 and gp_absent >= 3 and 0 <= days_out <= 12:
                         self.team_vacated_min[t_abbr] = self.team_vacated_min.get(t_abbr, 0.0) + (0.65 * vac_min)
@@ -955,7 +958,9 @@ class UnifiedApexEngine:
             usg_pct = _safe_float(profile.get("USG_PCT_STABLE"), 0.20)
             cons_books_n = _safe_int(row.get("Consensus_Books"), 0)
 
-            vacated_usg = self.team_vacated_usg.get(player_team, 0.0)
+            vacated_usg = max(0.0, self.team_vacated_usg.get(player_team, 0.0) - self.player_vac_usg_contrib.get(p_key, 0.0))
+            if vacated_usg >= 0.14:
+                triggers.append(f"STAR_VAC({vacated_usg:.2f})")
             if self.min_model is None and cons_books_n < 3 and vacated_usg >= 0.25 and usg_pct >= 0.18:
                 f09_rates = {"PTS": 0.03, "AST": 0.035, "REB": 0.025}
                 f09_caps = {"PTS": 0.015, "AST": 0.020, "REB": 0.015}
@@ -1017,17 +1022,25 @@ class UnifiedApexEngine:
             min_l10 = _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 0.0))
             min_floor_ok = max(min_l5, min_l10) >= 16.0
             fg3a_l10_val = _safe_float(profile.get("FG3A_L10"), 0.0)
+            stat_l5_val = _safe_float(profile.get(f"{market}_L5"), 0.0)
+            stat_l10_val = _safe_float(profile.get(f"{market}_L10"), 0.0)
+            fga_l10_val = _safe_float(profile.get("FGA_L10"), 0.0)
             role_ok = min_floor_ok and (
                 (min_l10 >= 18.0) if market == "REB"
-                else ((min_l10 >= 18.0 and fg3a_l10_val >= 2.5) if market == "FG3M" else (usg_pct >= self.min_usage))
+                else ((min_l10 >= 18.0 and fg3a_l10_val >= 2.5) if market == "FG3M"
+                else (((usg_pct >= self.min_usage) or (min_l10 >= 24.0 and fga_l10_val >= 6.0)) if market == "PTS"
+                else (usg_pct >= self.min_usage)))
             )
 
             def _eval_offer_gates(off: dict) -> tuple[int, str, bool, bool, bool]:
                 req_e = (self.min_ev if off["Side"] == "OVER" else (self.min_ev + 0.005)) + b2b_pen
                 u_shock_z = (off["Milestone"] - mean_val) / max(1.0, std_val)
                 u_shock_ratio = off["Milestone"] / max(0.5, mean_val)
+                uncapped_player = (p_key not in self.min_caps) and (p_key not in self.penalties)
                 under_trap = off["Side"] == "UNDER" and (
                     (u_shock_ratio >= 1.30 and u_shock_z >= 1.00)
+                    or (uncapped_player and off["Milestone"] >= 4.5 and u_shock_ratio >= 1.35)
+                    or (uncapped_player and stat_l5_val >= off["Milestone"] and stat_l5_val > (stat_l10_val + 0.5))
                     or (u_shock_z >= 1.35)
                     or (min_l10 < 20.0 and u_shock_z > 1.10)
                 )
@@ -1042,6 +1055,16 @@ class UnifiedApexEngine:
                     and not over_trap
                 )
                 p_aligned = (off["Raw_Model_Prob_%"] >= 52.0) and (off["Perf_Z_Score"] >= 0.10)
+                # Require non-negative model alpha vs 10-book sharp prior (blocks negative-alpha shop-only BUY leaks)
+                alpha_ok = (off["Model_Prob_%"] >= off["Prior_Prob_%"]) or (p_key in self.min_caps) or (p_key in self.penalties)
+                # Block BUY UNDER into fresh star-teammate usage vacuums (0-12 days OUT/DOUBTFUL; 0.65*0.22 = 0.143)
+                vac_under_ok = not (
+                    off["Side"] == "UNDER"
+                    and vacated_usg >= 0.14
+                    and (usg_pct >= 0.16 or min_l10 >= 22.0)
+                    and (p_key not in self.min_caps)
+                    and (p_key not in self.penalties)
+                )
                 # Dual-market UNDER alignment: both 10-book sharp prior AND executing book must lean UNDER (>=50%)
                 u_mkt_aligned = (off["Side"] != "UNDER") or (min(off["Prior_Prob_%"], off["NoVig_Prob_%"]) >= 50.0) or (p_key in self.min_caps) or (p_key in self.penalties)
                 # Exclude unverified AST:UNDER from BUY/LEAN in parity with optimize_parlays/final_verdict
@@ -1053,6 +1076,8 @@ class UnifiedApexEngine:
                 b_gate = (
                     off["Two_Way"]
                     and p_aligned
+                    and alpha_ok
+                    and vac_under_ok
                     and u_mkt_aligned
                     and ast_under_ok
                     and gtd_ok
@@ -1227,6 +1252,7 @@ class UnifiedApexEngine:
                     "MIN_L10": round(min_l10, 1),
                     "MIN_HAT": round(min_hat, 1),
                     "Vacated_Team_Min": round(team_vac_min, 1),
+                    "Vacated_Team_USG": round(vacated_usg, 3),
                     "Raw_Model_Prob_%": best_offer["Raw_Model_Prob_%"],
                     "Perf_Z_Score": best_offer["Perf_Z_Score"],
                     "Model_Prob_%": best_offer["Model_Prob_%"],
@@ -1235,6 +1261,8 @@ class UnifiedApexEngine:
                     "Logit_Div": best_offer["Logit_Div"],
                     "NoVig_Prob_%": best_offer["NoVig_Prob_%"],
                     "Overround": best_offer["Overround"],
+                    "Alpha_Edge": round((best_offer["Model_Prob_%"] - best_offer["Prior_Prob_%"]) / 100.0, 4),
+                    "Shop_Edge": round((best_offer["Prior_Prob_%"] - best_offer["NoVig_Prob_%"]) / 100.0, 4),
                     "EV_Edge": best_offer["EV_Edge"],
                     "EV_Return": best_offer["EV_Return"],
                     "Kelly_025x": kelly_stake,
@@ -1266,6 +1294,8 @@ class UnifiedApexEngine:
                         "Prior_Prob_%": bk_off["Prior_Prob_%"],
                         "NoVig_Prob_%": bk_off["NoVig_Prob_%"],
                         "Overround": bk_off["Overround"],
+                        "Alpha_Edge": round((bk_off["Model_Prob_%"] - bk_off["Prior_Prob_%"]) / 100.0, 4),
+                        "Shop_Edge": round((bk_off["Prior_Prob_%"] - bk_off["NoVig_Prob_%"]) / 100.0, 4),
                         "EV_Edge": bk_off["EV_Edge"],
                         "EV_Return": bk_off["EV_Return"],
                         "Action": f"BUY {bk_off['Side']}",
