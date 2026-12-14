@@ -81,6 +81,10 @@ def main() -> None:
         "6/6 Performance-Aligned Same-Book Parlays",
         [PY, "Scripts/optimize_parlays.py", "--date", op_date, "--haircut", "0.02"],
     )
+    run_step(
+        "6.5/6 Counterfactual Resilient Combos",
+        [PY, "Scripts/build_resilient_combos.py", "--date", op_date, "--haircut", "0.02", "--same-book"],
+    )
     print("\n[+] Pipeline finished cleanly.")
 
 

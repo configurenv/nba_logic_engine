@@ -106,7 +106,7 @@ def fetch_espn_day_boxscores(slate_date: str) -> pd.DataFrame:
         print(f"[!] ESPN box-score fallback warning: {exc}")
     return pd.DataFrame(rows)
 
-def grade_date(slate_date: str) -> None:
+def grade_date(slate_date: str, dry_run: bool = False) -> None:
     slate_path = SIM_DIR / f"APEX_SLATE_{slate_date}.csv"
     if not slate_path.exists():
         print(f"[!] Slate file not found: {slate_path}")
@@ -168,7 +168,8 @@ def grade_date(slate_date: str) -> None:
         (merged["Actual"] < merged["Milestone"]).astype(float),
     )
     merged["Won"] = np.where(is_push, np.nan, raw_won)
-    merged["Abs_Err"] = (merged["Actual"] - merged["Expected_Target"]).abs()
+    merged["Err_AE"] = merged["Actual"] - merged["Expected_Target"]
+    merged["Abs_Err"] = merged["Err_AE"].abs()
     p_clip = np.clip(merged["Model_Prob_%"] / 100.0, 1e-6, 1.0 - 1e-6)
     m_clip = np.clip(merged["NoVig_Prob_%"] / 100.0, 1e-6, 1.0 - 1e-6)
     merged["Brier"] = np.where(is_push, np.nan, (p_clip - merged["Won"]) ** 2)
@@ -176,6 +177,21 @@ def grade_date(slate_date: str) -> None:
     if "Prior_Prob_%" in merged.columns:
         pr_clip = np.clip(pd.to_numeric(merged["Prior_Prob_%"], errors="coerce") / 100.0, 1e-6, 1.0 - 1e-6)
         merged["Prior_Brier"] = np.where(is_push | pr_clip.isna(), np.nan, (pr_clip - merged["Won"]) ** 2)
+        merged["Prior_LogLoss"] = np.where(
+            is_push | pr_clip.isna(),
+            np.nan,
+            -(merged["Won"] * np.log(pr_clip) + (1.0 - merged["Won"]) * np.log(1.0 - pr_clip)),
+        )
+        merged["Alpha_Edge"] = np.where(pr_clip.notna(), p_clip - pr_clip, np.nan)
+        merged["Shop_Edge"] = np.where(pr_clip.notna(), pr_clip - m_clip, np.nan)
+    if "Raw_Model_Prob_%" in merged.columns:
+        raw_clip = np.clip(pd.to_numeric(merged["Raw_Model_Prob_%"], errors="coerce") / 100.0, 1e-6, 1.0 - 1e-6)
+        merged["Raw_Brier"] = np.where(is_push | raw_clip.isna(), np.nan, (raw_clip - merged["Won"]) ** 2)
+        merged["Raw_LogLoss"] = np.where(
+            is_push | raw_clip.isna(),
+            np.nan,
+            -(merged["Won"] * np.log(raw_clip) + (1.0 - merged["Won"]) * np.log(1.0 - raw_clip)),
+        )
     merged["LogLoss"] = np.where(
         is_push,
         np.nan,
@@ -229,26 +245,27 @@ def grade_date(slate_date: str) -> None:
                     clv, clv_est, clv_prior, clv_ev, close_ms, line_mv = np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
                     has_close = False
                     if not player_hist.empty:
-                        hrow = player_hist.iloc[-1]
                         cap_raw = (
                             r.get("First_Captured_UTC")
                             if ("First_Captured_UTC" in merged.columns and pd.notna(r.get("First_Captured_UTC")))
                             else r.get("Props_Captured_UTC")
                         )
-                        if pd.notna(cap_raw):
-                            bet_dt = pd.to_datetime(cap_raw, utc=True, errors="coerce")
-                            has_close = (
-                                pd.notna(bet_dt)
-                                and pd.notna(hrow["_cap_dt"])
-                                and ((hrow["_cap_dt"] - bet_dt) >= min_close_gap)
-                            )
-                        else:
-                            first_dt = player_hist.iloc[0]["_cap_dt"]
-                            has_close = (
-                                pd.notna(first_dt)
-                                and pd.notna(hrow["_cap_dt"])
-                                and ((hrow["_cap_dt"] - first_dt) >= min_close_gap)
-                            )
+                        ref_dt = (
+                            pd.to_datetime(cap_raw, utc=True, errors="coerce")
+                            if pd.notna(cap_raw)
+                            else player_hist.iloc[0]["_cap_dt"]
+                        )
+                        if pd.notna(ref_dt):
+                            valid_close = player_hist[(player_hist["_cap_dt"] - ref_dt) >= min_close_gap]
+                            if not valid_close.empty:
+                                has_close = True
+                                hrow = valid_close.iloc[-1]
+                                if {"Consensus_Milestone", "Consensus_NoVig_Over"}.issubset(valid_close.columns):
+                                    c_ms_s = pd.to_numeric(valid_close["Consensus_Milestone"], errors="coerce")
+                                    c_fo_s = pd.to_numeric(valid_close["Consensus_NoVig_Over"], errors="coerce")
+                                    cons_valid = valid_close[c_ms_s.notna() & c_fo_s.between(0.01, 0.99)]
+                                    if not cons_valid.empty:
+                                        hrow = cons_valid.iloc[-1]
                     if has_close:
                         target_ms = float(r["Milestone"])
                         # Priority 1: Sharp multi-book consensus closing line; Priority 2: Book-specific close
@@ -310,7 +327,8 @@ def grade_date(slate_date: str) -> None:
                 merged["CLV_EV_%"] = clv_ev_vals
 
     out_path = SIM_DIR / f"GRADED_SLATE_{slate_date}.csv"
-    merged.drop(columns=["P_KEY"]).to_csv(out_path, index=False, encoding="utf-8-sig")
+    if not dry_run:
+        merged.drop(columns=["P_KEY"]).to_csv(out_path, index=False, encoding="utf-8-sig")
 
     buys = merged[merged["Action"].str.startswith("BUY", na=False)]
     print("=" * 78)
@@ -320,13 +338,21 @@ def grade_date(slate_date: str) -> None:
     mkt_b = float(merged["Market_Brier"].mean())
     bss = (1.0 - (mod_b / mkt_b)) if mkt_b > 0 else float("nan")
     prior_str = ""
+    prior_ll_str = ""
+    raw_str = ""
     if "Prior_Brier" in merged.columns and merged["Prior_Brier"].notna().any():
         pb = float(merged["Prior_Brier"].mean())
         pbss = (1.0 - (mod_b / pb)) if pb > 0 else float("nan")
         prior_str = f" | SharpPrior: {pb:.4f} (BSS_Prior: {pbss:+.4f})"
+    if "Prior_LogLoss" in merged.columns and merged["Prior_LogLoss"].notna().any():
+        prior_ll_str = f" | Prior: {merged['Prior_LogLoss'].mean():.4f}"
+    if "Raw_Brier" in merged.columns and merged["Raw_Brier"].notna().any():
+        raw_str = f" | RawOnly: {merged['Raw_Brier'].mean():.4f}"
     print(
-        f"  Overall MAE:   {merged['Abs_Err'].mean():.2f} | Model Brier: {mod_b:.4f} (Mkt: {mkt_b:.4f}, BSS: {bss:+.4f}){prior_str} | "
-        f"LogLoss: {merged['LogLoss'].mean():.4f} (Mkt: {merged['Market_LogLoss'].mean():.4f})"
+        f"  Overall MAE:   {merged['Abs_Err'].mean():.2f} | Model Brier: {mod_b:.4f} (Mkt: {mkt_b:.4f}, BSS: {bss:+.4f}){prior_str}{raw_str}"
+    )
+    print(
+        f"  LogLoss:       {merged['LogLoss'].mean():.4f} (Mkt: {merged['Market_LogLoss'].mean():.4f}{prior_ll_str})"
     )
     if "CLV_Est_Prob_Pts" in merged.columns and merged["CLV_Est_Prob_Pts"].notna().any():
         n_est = int(merged["CLV_Est_Prob_Pts"].notna().sum())
@@ -339,17 +365,28 @@ def grade_date(slate_date: str) -> None:
         )
         buy_clv_str = ""
         if not buys.empty and buys["CLV_Est_Prob_Pts"].notna().any():
-            buy_clv_str = f" | BUY CLV: {buys['CLV_Est_Prob_Pts'].mean():+.2f} (n={int(buys['CLV_Est_Prob_Pts'].notna().sum())})"
+            n_bclv = int(buys["CLV_Est_Prob_Pts"].notna().sum())
+            b_prior_clv = f", PriorCLV: {buys['CLV_Prior_Pts'].mean():+.2f}" if "CLV_Prior_Pts" in buys.columns and buys["CLV_Prior_Pts"].notna().any() else ""
+            b_ev_clv = f", CLV_EV: {buys['CLV_EV_%'].mean():+.2f}%" if "CLV_EV_%" in buys.columns and buys["CLV_EV_%"].notna().any() else ""
+            buy_clv_str = f" | BUY CLV: {buys['CLV_Est_Prob_Pts'].mean():+.2f}{b_prior_clv}{b_ev_clv} (n={n_bclv})"
         print(f"  Mean CLV:      {ex_str}All-Lines Est: {merged['CLV_Est_Prob_Pts'].mean():+.2f} prob pts (n={n_est}){mv_str}{buy_clv_str}")
-    mkt_all = merged.groupby("Market").agg(
-        count=("Won", "count"),
-        mae=("Abs_Err", "mean"),
-        model_brier=("Brier", "mean"),
-        mkt_brier=("Market_Brier", "mean"),
-    )
-    mkt_all["bss"] = 1.0 - (mkt_all["model_brier"] / mkt_all["mkt_brier"])
+    agg_spec = {
+        "count": ("Won", "count"),
+        "mae": ("Abs_Err", "mean"),
+        "bias_ae": ("Err_AE", "mean"),
+        "model_brier": ("Brier", "mean"),
+        "mkt_brier": ("Market_Brier", "mean"),
+    }
+    if "Prior_Brier" in merged.columns and merged["Prior_Brier"].notna().any():
+        agg_spec["prior_brier"] = ("Prior_Brier", "mean")
+    if "Raw_Brier" in merged.columns and merged["Raw_Brier"].notna().any():
+        agg_spec["raw_brier"] = ("Raw_Brier", "mean")
+    mkt_all = merged.groupby("Market").agg(**agg_spec)
+    mkt_all["bss_mkt"] = 1.0 - (mkt_all["model_brier"] / mkt_all["mkt_brier"])
+    if "prior_brier" in mkt_all.columns:
+        mkt_all["bss_prior"] = 1.0 - (mkt_all["model_brier"] / mkt_all["prior_brier"])
     print("\n  --- Full-Slate Skill by Market (All Lines) ---")
-    print(mkt_all.round({"mae": 2, "model_brier": 4, "mkt_brier": 4, "bss": 4}).to_string())
+    print(mkt_all.round({"mae": 2, "bias_ae": 3, "model_brier": 4, "prior_brier": 4, "raw_brier": 4, "mkt_brier": 4, "bss_prior": 4, "bss_mkt": 4}).to_string())
     if not buys.empty:
         decided = buys[buys["Won"].notna()]
         n_dec = len(decided)
@@ -357,10 +394,21 @@ def grade_date(slate_date: str) -> None:
         buy_mb = float(buys["Brier"].mean())
         buy_kb = float(buys["Market_Brier"].mean())
         buy_bss = (1.0 - (buy_mb / buy_kb)) if buy_kb > 0 else float("nan")
+        buy_prior_str = ""
+        if "Prior_Brier" in buys.columns and buys["Prior_Brier"].notna().any():
+            buy_pb = float(buys["Prior_Brier"].mean())
+            buy_pbss = (1.0 - (buy_mb / buy_pb)) if buy_pb > 0 else float("nan")
+            buy_prior_str = f" | Prior: {buy_pb:.4f}, BSS_Prior: {buy_pbss:+.4f}"
+        edge_decomp_str = ""
+        if {"Alpha_Edge", "Shop_Edge"}.issubset(buys.columns) and buys["Alpha_Edge"].notna().any():
+            edge_decomp_str = (
+                f" | AlphaEdge: {buys['Alpha_Edge'].mean()*100:+.2f}% | "
+                f"ShopEdge: {buys['Shop_Edge'].mean()*100:+.2f}%"
+            )
         push_tag = f" ({n_push}P)" if n_push else ""
         print(
             f"  BUY Picks:     {int(decided['Won'].sum())}/{n_dec}{push_tag} ({decided['Won'].mean():.1%}) | "
-            f"BUY Brier: {buy_mb:.4f} (Mkt: {buy_kb:.4f}, BSS: {buy_bss:+.4f}) | "
+            f"BUY Brier: {buy_mb:.4f} (Mkt: {buy_kb:.4f}, BSS: {buy_bss:+.4f}{buy_prior_str}){edge_decomp_str} | "
             f"Flat 1u PnL: {buys['PnL_1u'].sum():+.2f}u (ROI: {buys['PnL_1u'].mean():.1%})"
         )
         print("\n  --- Breakdown by Market ---")
@@ -399,12 +447,16 @@ def grade_date(slate_date: str) -> None:
             f"LEAN Brier: {l_mb:.4f} (Mkt: {l_kb:.4f}, BSS: {l_bss:+.4f}) | "
             f"Flat 1u PnL: {leans['PnL_1u'].sum():+.2f}u (ROI: {leans['PnL_1u'].mean():.1%})"
         )
-    print(f"[+] Saved detailed grade sheet -> {out_path}")
+    if dry_run:
+        print(f"[DRY-RUN] Verified grade metrics without mutating {out_path}")
+    else:
+        print(f"[+] Saved detailed grade sheet -> {out_path}")
     print("=" * 78)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Grade simulated slate against actual box scores.")
     parser.add_argument("--date", required=True, help="Slate date (YYYY-MM-DD).")
+    parser.add_argument("--dry-run", action="store_true", help="Print full calibration/CLV audit without overwriting GRADED_SLATE_<DATE>.csv.")
     args = parser.parse_args()
-    grade_date(args.date)
+    grade_date(args.date, dry_run=args.dry_run)

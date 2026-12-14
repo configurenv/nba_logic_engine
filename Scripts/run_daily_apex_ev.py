@@ -57,12 +57,12 @@ BRAIN_PATHS = {
 }
 
 MARKET_MODEL_WEIGHTS = {
-    "PTS": 0.16,
-    "REB": 0.18,
-    "AST": 0.13,
-    "FG3M": 0.08,
+    "PTS": 0.19,
+    "REB": 0.20,
+    "AST": 0.08,
+    "FG3M": 0.03,
 }
-MAX_SHOCK_LOGIT_DIV = 1.25
+MAX_SHOCK_LOGIT_DIV = 1.35
 
 # Out-of-sample logit recalibration fallback (intercept, slope) applied before Bayesian pooling
 MARKET_LOGIT_CALIBRATION = {
@@ -71,12 +71,12 @@ MARKET_LOGIT_CALIBRATION = {
     "AST": (0.00, 0.85),
     "FG3M": (0.00, 0.82),
 }
-# Live-market residual temperature dampening (aligned to Test B OOS BSS_Prior & Live 6A alpha)
+# Live-market residual temperature dampening (aligned to V3.9 Test B OOS BSS_Prior optimum)
 MARKET_RESIDUAL_TEMP = {
     "PTS": 0.96,
     "REB": 0.98,
     "AST": 0.85,
-    "FG3M": 0.85,
+    "FG3M": 0.80,
 }
 MANIFEST_INTERCEPT_SHRINK = 0.65
 MANIFEST_INTERCEPT_CAP = 0.065
@@ -365,6 +365,7 @@ class UnifiedApexEngine:
                         "OPP_REB_ALLOWED_PG": _safe_float(row.get("OPP_REB_ALLOWED_PG"), 44.0),
                         "OPP_AST_ALLOWED_PG": _safe_float(row.get("OPP_AST_ALLOWED_PG"), 26.0),
                         "OPP_FG3M_ALLOWED_PG": _safe_float(row.get("OPP_FG3M_ALLOWED_PG"), 13.0),
+                        "TEAM_NET_RTG_PIT": _safe_float(row.get("TEAM_NET_RTG_PIT"), 0.0),
                     }
                 print(f"[+] Loaded {len(self.opp_allowances)} team opponent-allowance profiles.")
 
@@ -554,8 +555,18 @@ class UnifiedApexEngine:
                 "OPP_REB_ALLOWED_PG": 44.0,
                 "OPP_AST_ALLOWED_PG": 26.0,
                 "OPP_FG3M_ALLOWED_PG": 13.0,
+                "TEAM_NET_RTG_PIT": 0.0,
             },
         )
+        tm_abbr = str(profile.get("TEAM_ABBR", "")).strip().upper()
+        tm_net_rtg = self.opp_allowances.get(tm_abbr, {}).get("TEAM_NET_RTG_PIT", 0.0)
+        opp_net_rtg = opp_all.get("TEAM_NET_RTG_PIT", 0.0)
+        abs_net_rtg_diff = round(abs(tm_net_rtg - opp_net_rtg), 3)
+        eff_min = float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)
+        tsa_pm = _safe_float(profile.get("TSA_PM_PIT"), 0.400)
+        ts_pct = _safe_float(profile.get("TS_PCT_PIT"), 0.575)
+        fg3a_pm = _safe_float(profile.get("FG3A_PM_PIT"), 0.155)
+        fg3_pct = _safe_float(profile.get("FG3_PCT_PIT"), 0.360)
         pts_sea = _safe_float(profile.get("PTS_STABLE"), 10.0)
         reb_sea = _safe_float(profile.get("REB_STABLE"), 3.5)
         fg3m_sea = _safe_float(profile.get("FG3M_STABLE"), 1.0)
@@ -564,6 +575,7 @@ class UnifiedApexEngine:
             "REST_DAYS": rest_days,
             "IS_B2B": is_b2b,
             "GP_PRIOR": _safe_float(profile.get("GP_LOGS"), 10.0),
+            "MIN_L3": _safe_float(profile.get("MIN_L3"), _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 20.0))),
             "MIN_L5": _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 20.0)),
             "MIN_L10": _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 20.0)),
             "MIN_STD10": _safe_float(profile.get("MIN_STD_10"), 4.5),
@@ -616,7 +628,17 @@ class UnifiedApexEngine:
             "PTS_RXM_PROJ": round(_safe_float(profile.get("PTS_PM_PIT"), 0.460) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
             "REB_RXM_PROJ": round(_safe_float(profile.get("REB_PM_PIT"), 0.180) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
             "AST_RXM_PROJ": round(_safe_float(profile.get("AST_PM_PIT"), 0.110) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
-            "FG3M_RXM_PROJ": round(_safe_float(profile.get("FG3M_PM_PIT"), 0.055) * (float(min_hat) if min_hat is not None else _safe_float(profile.get("MIN_L10"), 20.0)), 3),
+            "FG3M_RXM_PROJ": round(_safe_float(profile.get("FG3M_PM_PIT"), 0.055) * eff_min, 3),
+            "ABS_NET_RTG_DIFF_PIT": abs_net_rtg_diff,
+            "TSA_PM_PIT": tsa_pm,
+            "PTS_EFF_PROJ": round(tsa_pm * eff_min * 2.0 * ts_pct, 3),
+            "DREB_PCT_PIT": _safe_float(profile.get("DREB_PCT_PIT"), 0.150),
+            "REB_PCT_PIT": _safe_float(profile.get("REB_PCT_PIT"), 0.100),
+            "AST_PCT_PIT": _safe_float(profile.get("AST_PCT_PIT"), 0.145),
+            "FG3A_PM_PIT": fg3a_pm,
+            "FG3M_EFF_PROJ": round(fg3a_pm * eff_min * fg3_pct, 3),
+            "FG3M_SHARE_PIT": _safe_float(profile.get("FG3M_SHARE_PIT"), 0.0923),
+            "PTS_3PT_SHARE_PIT": _safe_float(profile.get("PTS_3PT_SHARE_PIT"), 0.300),
             **opp_ctx,
             **opp_all,
         }
@@ -631,7 +653,7 @@ class UnifiedApexEngine:
             warned_set.update(new_missing)
         return [float(combined.get(c, 0.0)) for c in cols]
 
-    def run(self, include_alternates: bool = False, target_date: str = "", props_file: str = "") -> None:
+    def run(self, include_alternates: bool = False, target_date: str = "", props_file: str = "", force_overwrite: bool = False) -> None:
         active_props_path = Path(props_file) if props_file else PROPS_PATH
         if not active_props_path.exists():
             print(f"[!] Missing props file: {active_props_path}")
@@ -643,29 +665,43 @@ class UnifiedApexEngine:
             print("[!] hybrid_prop_master.csv is empty.")
             return
 
-        if "Is_Live" in props_df.columns:
-            props_df = props_df[pd.to_numeric(props_df["Is_Live"], errors="coerce").fillna(0) == 0].copy()
-
-        file_mtime_utc = datetime.fromtimestamp(active_props_path.stat().st_mtime, tz=timezone.utc)
-        props_captured_iso = file_mtime_utc.isoformat()
-        # Guard against cached in-play props captured after tip-off even when Is_Live is absent
-        if "Commence_Time_UTC" in props_df.columns:
-            commence_dt = pd.to_datetime(props_df["Commence_Time_UTC"], utc=True, errors="coerce")
-            pregame_mask = commence_dt.isna() | (commence_dt > file_mtime_utc)
-            dropped_live = int((~pregame_mask).sum())
-            if dropped_live > 0:
-                print(f"[!] Filtered {dropped_live} in-play prop rows captured after tip-off ({file_mtime_utc.strftime('%H:%M UTC')}).")
-            props_df = props_df[pregame_mask].copy()
-
         file_date = (
             str(props_df["Game_Date"].dropna().iloc[0]).strip()
             if "Game_Date" in props_df.columns and not props_df["Game_Date"].dropna().empty
             else ""
         )
         if target_date and file_date and file_date != target_date:
-            print(f"[!] Stale props: hybrid_prop_master.csv is {file_date}, expected {target_date}. Aborting.")
+            print(f"[!] Stale props: {active_props_path.name} is {file_date}, expected {target_date}. Aborting.")
             return
         slate_date = target_date or file_date or datetime.now().strftime("%Y-%m-%d")
+
+        graded_lock = SIM_DIR / f"GRADED_SLATE_{slate_date}.csv"
+        if graded_lock.exists() and not force_overwrite:
+            print(
+                f"[!] Immutability Guard: {graded_lock.name} already exists (slate finalized/graded). "
+                f"Aborting to protect pre-tip APEX_SLATE_{slate_date}.csv (pass --force-overwrite to override)."
+            )
+            return
+
+        if "Is_Live" in props_df.columns:
+            props_df = props_df[pd.to_numeric(props_df["Is_Live"], errors="coerce").fillna(0) == 0].copy()
+
+        now_utc = datetime.now(timezone.utc)
+        file_mtime_utc = datetime.fromtimestamp(active_props_path.stat().st_mtime, tz=timezone.utc)
+        cutoff_utc = max(file_mtime_utc, now_utc)
+        props_captured_iso = file_mtime_utc.isoformat()
+        # Guard against in-play/commenced props using max(file_mtime_utc, now_utc) so started games stay locked
+        if "Commence_Time_UTC" in props_df.columns:
+            commence_dt = pd.to_datetime(props_df["Commence_Time_UTC"], utc=True, errors="coerce")
+            pregame_mask = commence_dt.isna() | (commence_dt > cutoff_utc)
+            dropped_live = int((~pregame_mask).sum())
+            if dropped_live > 0:
+                print(f"[!] Filtered {dropped_live} commenced/in-play prop rows (cutoff {cutoff_utc.strftime('%H:%M UTC')}).")
+            props_df = props_df[pregame_mask].copy()
+
+        if props_df.empty:
+            print(f"[!] Zero pre-tipoff prop rows remaining for {slate_date}; existing APEX_SLATE preserved.")
+            return
 
         # Guard against next-day/prior-day games stamped under wrong Game_Date across UTC midnight
         if "Commence_Time_UTC" in props_df.columns and not props_df.empty:
@@ -681,6 +717,20 @@ class UnifiedApexEngine:
         print(f"NBA LOGIC ENGINE — QUANTILE APEX SIMULATION & NO-VIG EV ENGINE ({slate_date})")
         print("=" * 80)
         self.load_dependencies(slate_date)
+
+        # Lookahead Guard: abort if QUANTUM_STABILIZED_INTEL.csv already ingested box scores on/after slate_date
+        lookahead_n = sum(
+            1
+            for prof in self.intel_db.values()
+            if str(prof.get("LAST_GAME_DATE", "")).strip()[:10] >= slate_date
+            and str(prof.get("LAST_GAME_DATE", "")).strip().lower() not in ("", "nan")
+        )
+        if lookahead_n >= 5 and not force_overwrite:
+            print(
+                f"[!] Lookahead Guard: {lookahead_n} profiles in QUANTUM_STABILIZED_INTEL.csv already include "
+                f"box scores on/after {slate_date}. Aborting to prevent lookahead leakage."
+            )
+            return
 
         def _norm_book_key(raw_bk, default_key: str = "williamhill_us") -> str:
             bk = re.sub(r"[^a-z0-9_]+", "", str(raw_bk or "").strip().lower())
@@ -702,8 +752,9 @@ class UnifiedApexEngine:
                         pb_day = pb_day[pd.to_numeric(pb_day["Is_Live"], errors="coerce").fillna(0) == 0]
                     if "Commence_Time_UTC" in pb_day.columns:
                         pb_mtime_utc = datetime.fromtimestamp(PLAYABLE_BOARD_PATH.stat().st_mtime, tz=timezone.utc)
+                        pb_cutoff_utc = max(pb_mtime_utc, now_utc)
                         pb_com = pd.to_datetime(pb_day["Commence_Time_UTC"], utc=True, errors="coerce")
-                        pb_day = pb_day[pb_com.isna() | (pb_com > pb_mtime_utc)]
+                        pb_day = pb_day[pb_com.isna() | (pb_com > pb_cutoff_utc)]
                     for _, pr in pb_day.iterrows():
                         pb_mkt = normalize_market(str(pr.get("Prop Type", "")), include_alternates=include_alternates)
                         pb_pk = sanitize_name(pr.get("Player", ""))
@@ -976,14 +1027,14 @@ class UnifiedApexEngine:
                 u_shock_z = (off["Milestone"] - mean_val) / max(1.0, std_val)
                 u_shock_ratio = off["Milestone"] / max(0.5, mean_val)
                 under_trap = off["Side"] == "UNDER" and (
-                    (u_shock_ratio >= 1.22 and u_shock_z >= 0.55)
-                    or (u_shock_ratio >= 1.15 and u_shock_z >= 0.85)
-                    or (min_l10 < 20.0 and u_shock_z > 1.25)
+                    (u_shock_ratio >= 1.30 and u_shock_z >= 1.00)
+                    or (u_shock_z >= 1.35)
+                    or (min_l10 < 20.0 and u_shock_z > 1.10)
                 )
                 over_trap = off["Side"] == "OVER" and (
-                    (u_shock_ratio <= 0.80 and u_shock_z <= -0.55)
-                    or (u_shock_ratio <= 0.85 and u_shock_z <= -0.85)
-                    or (min_l10 < 20.0 and u_shock_z < -1.25)
+                    (u_shock_ratio <= 0.72 and u_shock_z <= -1.00)
+                    or (u_shock_z <= -1.35)
+                    or (min_l10 < 20.0 and u_shock_z < -1.10)
                 )
                 s_ok = (
                     off.get("Logit_Div", 0.0) <= MAX_SHOCK_LOGIT_DIV
@@ -1373,6 +1424,7 @@ if __name__ == "__main__":
     parser.add_argument("--date", type=str, default="", help="Expected slate date (YYYY-MM-DD).")
     parser.add_argument("--allow-gtd", action="store_true", help="Allow BUY signals on QUESTIONABLE/GTD players without verified minutes caps.")
     parser.add_argument("--props-file", type=str, default="", help="Optional custom prop board CSV path (defaults to Prop Master/hybrid_prop_master.csv).")
+    parser.add_argument("--force-overwrite", action="store_true", help="Override graded-slate immutability and lookahead guards (deliberate replay only).")
     args = parser.parse_args()
 
     engine = UnifiedApexEngine(
@@ -1382,4 +1434,9 @@ if __name__ == "__main__":
         max_per_game=args.max_per_game,
         allow_gtd=args.allow_gtd,
     )
-    engine.run(include_alternates=args.include_alternates, target_date=args.date, props_file=args.props_file)
+    engine.run(
+        include_alternates=args.include_alternates,
+        target_date=args.date,
+        props_file=args.props_file,
+        force_overwrite=args.force_overwrite,
+    )

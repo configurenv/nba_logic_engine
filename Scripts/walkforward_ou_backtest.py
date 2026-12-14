@@ -43,6 +43,7 @@ from Scripts.run_daily_apex_ev import (
     compute_novig_probs,
     interp_quantile_over_prob,
     log_odds_pool,
+    normalize_market,
     odds_to_implied_prob,
 )
 
@@ -238,8 +239,7 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
         com = pd.to_datetime(hist["Commence_Time_UTC"], utc=True, errors="coerce")
         hist = hist[com.isna() | (cap < com)].copy()
 
-    mkt_rev = {"POINTS": "PTS", "REBOUNDS": "REB", "ASSISTS": "AST", "THREES": "FG3M"}
-    hist["Market"] = hist["Prop Type"].astype(str).str.upper().map(lambda x: mkt_rev.get(x, x))
+    hist["Market"] = hist["Prop Type"].astype(str).map(lambda x: normalize_market(x, include_alternates=False))
     hist = hist[hist["Market"].isin(["PTS", "REB", "AST", "FG3M"])].copy()
     hist["P_SKEY"] = hist["Player"].apply(_skey)
 
@@ -341,14 +341,14 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                     shock_z = (ms - mean_val) / max(1.0, std_val)
                     shock_ratio = ms / max(0.5, mean_val)
                     under_trap = side_lbl == "UNDER" and (
-                        (shock_ratio >= 1.22 and shock_z >= 0.55)
-                        or (shock_ratio >= 1.15 and shock_z >= 0.85)
-                        or (min_l10 < 20.0 and shock_z > 1.25)
+                        (shock_ratio >= 1.30 and shock_z >= 1.00)
+                        or (shock_z >= 1.35)
+                        or (min_l10 < 20.0 and shock_z > 1.10)
                     )
                     over_trap = side_lbl == "OVER" and (
-                        (shock_ratio <= 0.80 and shock_z <= -0.55)
-                        or (shock_ratio <= 0.85 and shock_z <= -0.85)
-                        or (min_l10 < 20.0 and shock_z < -1.25)
+                        (shock_ratio <= 0.72 and shock_z <= -1.00)
+                        or (shock_z <= -1.35)
+                        or (min_l10 < 20.0 and shock_z < -1.10)
                     )
                     shock_ok = (logit_div <= MAX_SHOCK_LOGIT_DIV) and not under_trap and not over_trap
                     ast_under_ok = not (mkt == "AST" and side_lbl == "UNDER")
