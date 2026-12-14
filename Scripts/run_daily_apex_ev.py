@@ -1057,11 +1057,11 @@ class UnifiedApexEngine:
                 p_aligned = (off["Raw_Model_Prob_%"] >= 52.0) and (off["Perf_Z_Score"] >= 0.10)
                 # Require non-negative model alpha vs 10-book sharp prior (blocks negative-alpha shop-only BUY leaks)
                 alpha_ok = (off["Model_Prob_%"] >= off["Prior_Prob_%"]) or (p_key in self.min_caps) or (p_key in self.penalties)
-                # Block BUY UNDER into fresh star-teammate usage vacuums (0-12 days OUT/DOUBTFUL; 0.65*0.22 = 0.143)
+                # Block BUY UNDER into fresh star-teammate usage vacuums (0-12 days OUT/DOUBTFUL; includes MIN_HAT surge >= 22m)
                 vac_under_ok = not (
                     off["Side"] == "UNDER"
                     and vacated_usg >= 0.14
-                    and (usg_pct >= 0.16 or min_l10 >= 22.0)
+                    and (usg_pct >= 0.16 or min_l10 >= 22.0 or min_hat >= 22.0)
                     and (p_key not in self.min_caps)
                     and (p_key not in self.penalties)
                 )
