@@ -29,10 +29,10 @@ MANUAL_PATH = BASE_DIR / "Prop Master" / "manual_prop_master_backup.csv"
 PLAYABLE_PATH = BASE_DIR / "Prop Master" / "playable_book_board.csv"
 
 MKT_MAP = {
-    "POINTS": "PTS", "PTS": "PTS", "PLAYER_POINTS": "PTS",
-    "REBOUNDS": "REB", "REB": "REB", "PLAYER_REBOUNDS": "REB",
-    "ASSISTS": "AST", "AST": "AST", "PLAYER_ASSISTS": "AST",
-    "THREES": "FG3M", "3PT FG": "FG3M", "3PT_FG": "FG3M", "FG3M": "FG3M", "PLAYER_THREES": "FG3M",
+    "POINTS": "PTS", "PTS": "PTS", "PLAYER_POINTS": "PTS", "POINTS O/U": "PTS",
+    "REBOUNDS": "REB", "REB": "REB", "PLAYER_REBOUNDS": "REB", "REBOUNDS O/U": "REB",
+    "ASSISTS": "AST", "AST": "AST", "PLAYER_ASSISTS": "AST", "ASSISTS O/U": "AST",
+    "THREES": "FG3M", "3PT FG": "FG3M", "3PT_FG": "FG3M", "3PT FG O/U": "FG3M", "FG3M": "FG3M", "PLAYER_THREES": "FG3M",
 }
 
 

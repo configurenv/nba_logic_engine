@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-NBA LOGIC ENGINE -- USER-FRIENDLY DISCORD BRIEFING NOTIFIER (V4.0)
-Posts two clean Discord messages to DISCORD_CHANNEL_ID via Discord REST API v10:
-  Message 1 ([1/2]): Market & Odds Board (4-market best value + playable BUY offers)
-  Message 2 ([2/2]): Two stacked color-coded embeds in a single message:
-    - Embed A (Green): Today's Recommended Plays (PARLAY CORE + STRAIGHT BUY cards in plain English)
-    - Embed B (Amber): 4-Market Scan & Watchlist (plain-English status + why filtered leans were skipped)
+NBA LOGIC ENGINE -- USER-FRIENDLY DISCORD BRIEFING NOTIFIER (V4.1)
+Posts clean Discord briefing messages to DISCORD_CHANNEL_ID via Discord REST API v10:
+  - Standard slates (sim embeds <= 5,500 chars): 2 Discord posts
+      [1/2] Market & Odds Board (4-market best value + playable BUY offers)
+      [2/2] Stacked dual-embed post: Recommended Plays (Green) + Watchlist (Amber)
+  - Heavy slates (sim embeds > 5,500 chars): auto-splits into 3 Discord posts
+      [1/3] Market & Odds Board
+      [2/3] Today's Recommended Plays (Green)
+      [3/3] 4-Market Scan & Watchlist (Amber)
 """
 
 from __future__ import annotations
@@ -29,8 +32,9 @@ ENV_PATH = BASE_DIR / ".env"
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 NY_TZ = ZoneInfo("America/New_York")
-USER_AGENT = "DiscordBot (https://github.com/nba-logic-engine, 4.0)"
+USER_AGENT = "DiscordBot (https://github.com/nba-logic-engine, 4.1)"
 MARKETS_ORDER = ["PTS", "REB", "AST", "FG3M"]
+AUTO_SPLIT_THRESHOLD = 5500
 
 MARKET_NAMES = {
     "PTS": "Points",
@@ -425,15 +429,16 @@ def _load_enriched_slate(slate_date: str) -> pd.DataFrame | None:
     return df
 
 
-def build_market_embed(slate_date: str, max_offers: int = 10) -> dict:
+def build_market_embed(slate_date: str, max_offers: int = 10, total_parts: int = 2) -> dict:
     """Message 1: Plain-English 4-market best value board + playable sportsbook BUY offers."""
     ts_iso = datetime.now(NY_TZ).isoformat()
     enriched = _load_enriched_slate(slate_date)
     book_offers_df = _read_csv_safe(SIM_DIR / f"BOOK_OFFERS_{slate_date}.csv")
+    part_prefix = f"[1/{total_parts}]"
 
     if (enriched is None or enriched.empty) and (book_offers_df is None or book_offers_df.empty):
         return {
-            "title": f"[1/2] NBA Logic Engine | Market & Odds Board ({slate_date})",
+            "title": f"{part_prefix} NBA Logic Engine | Market & Odds Board ({slate_date})",
             "description": f"**Status:** No market odds or slate files found for {slate_date}.",
             "color": 0xE67E22,
             "timestamp": ts_iso,
@@ -493,7 +498,7 @@ def build_market_embed(slate_date: str, max_offers: int = 10) -> dict:
     })
 
     embed = {
-        "title": f"[1/2] NBA Logic Engine | Market & Odds Board ({slate_date})",
+        "title": f"{part_prefix} NBA Logic Engine | Market & Odds Board ({slate_date})",
         "description": "Best sportsbook pricing across all 4 prop markets compared against no-vig sharp consensus.",
         "color": 0x3498DB,
         "fields": fields,
@@ -503,25 +508,30 @@ def build_market_embed(slate_date: str, max_offers: int = 10) -> dict:
     return _enforce_message_embed_budget([embed])[0]
 
 
-def build_simulation_embeds(
+def build_simulation_messages(
     slate_date: str,
     max_legs: int = 8,
     max_watch: int = 6,
     mention: str = "",
-) -> list[dict]:
-    """Message 2: Returns two stacked embeds [buy_embed, watchlist_embed] for a single Discord message."""
+    split_threshold: int = AUTO_SPLIT_THRESHOLD,
+) -> tuple[list[list[dict]], bool]:
+    """
+    Builds simulation embeds and auto-splits them into two separate Discord posts
+    ([2/3] Recommended Plays and [3/3] Watchlist) whenever combined characters
+    exceed split_threshold (default 5,500).
+    """
     ts_iso = datetime.now(NY_TZ).isoformat()
     enriched = _load_enriched_slate(slate_date)
     parlay_df = _read_csv_safe(SIM_DIR / f"PARLAY_EV_SELECTIONS_{slate_date}.csv")
 
     if enriched is None or enriched.empty:
-        return [{
+        return [[{
             "title": f"[2/2] Today's Recommended Plays ({slate_date})",
             "description": f"**Status:** Missing or empty `APEX_SLATE_{slate_date}.csv`.",
             "color": 0xE67E22,
             "timestamp": ts_iso,
             "footer": {"text": f"nba_logic_engine | Two-Stage Quantile Simulation ({slate_date})"},
-        }]
+        }]], False
 
     parlay_keys: set[tuple[str, str, str]] = set()
     parlay_by_matchup: dict[str, str] = {}
@@ -756,7 +766,17 @@ def build_simulation_embeds(
         "footer": {"text": f"nba_logic_engine | Two-Stage Quantile Simulation ({slate_date} America/New_York)"},
     }
 
-    return _enforce_message_embed_budget([buy_embed, watchlist_embed])
+    combined_chars = _embed_char_count(buy_embed) + _embed_char_count(watchlist_embed)
+    if combined_chars > split_threshold:
+        buy_embed["title"] = f"[2/3] Today's Recommended Plays ({slate_date})"
+        buy_embed["timestamp"] = ts_iso
+        watchlist_embed["title"] = f"[3/3] 4-Market Scan & Watchlist -- Why We Passed ({slate_date})"
+        return [
+            _enforce_message_embed_budget([buy_embed]),
+            _enforce_message_embed_budget([watchlist_embed]),
+        ], True
+
+    return [_enforce_message_embed_budget([buy_embed, watchlist_embed])], False
 
 
 def fetch_recent_messages(token: str, channel_id: str, limit: int = 20) -> list[dict]:
@@ -802,6 +822,12 @@ def main() -> int:
     parser.add_argument("--mode", choices=["both", "market", "sim"], default="both", help="Which message(s) to send.")
     parser.add_argument("--max-legs", type=int, default=8, help="Max BUY picks / offers per embed (default: 8).")
     parser.add_argument("--max-watch", type=int, default=6, help="Max Watchlist picks across all 4 markets (default: 6).")
+    parser.add_argument(
+        "--split-threshold",
+        type=int,
+        default=AUTO_SPLIT_THRESHOLD,
+        help=f"Auto-split Simulation + Watchlist into 2 posts when combined chars exceed this limit (default: {AUTO_SPLIT_THRESHOLD}).",
+    )
     parser.add_argument("--mention", type=str, default="", help="Optional role/user mention on Simulation message.")
     parser.add_argument("--dedupe", action="store_true", help="Skip posting a message if its primary embed title already exists.")
     parser.add_argument("--dry-run", action="store_true", help="Preview built embeds without calling Discord.")
@@ -811,20 +837,27 @@ def main() -> int:
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
     channel_id = os.getenv("DISCORD_CHANNEL_ID", "").strip()
 
-    messages_to_send: list[list[dict]] = []
-    if args.mode in ("both", "market"):
-        messages_to_send.append([build_market_embed(slate_date, max_offers=args.max_legs)])
+    sim_messages: list[list[dict]] = []
+    did_split = False
     if args.mode in ("both", "sim"):
-        messages_to_send.append(
-            build_simulation_embeds(
-                slate_date,
-                max_legs=args.max_legs,
-                max_watch=args.max_watch,
-                mention=args.mention,
-            )
+        sim_messages, did_split = build_simulation_messages(
+            slate_date,
+            max_legs=args.max_legs,
+            max_watch=args.max_watch,
+            mention=args.mention,
+            split_threshold=args.split_threshold,
         )
 
+    messages_to_send: list[list[dict]] = []
+    if args.mode in ("both", "market"):
+        total_parts = 3 if did_split else 2
+        messages_to_send.append([build_market_embed(slate_date, max_offers=args.max_legs, total_parts=total_parts)])
+    if args.mode in ("both", "sim"):
+        messages_to_send.extend(sim_messages)
+
     if args.dry_run:
+        if did_split:
+            print(f"[*] Heavy-slate auto-split active (> {args.split_threshold} chars): sending Recommended Plays and Watchlist as separate posts.")
         for m_idx, emb_list in enumerate(messages_to_send, start=1):
             total_chars = sum(_embed_char_count(e) for e in emb_list)
             print(
