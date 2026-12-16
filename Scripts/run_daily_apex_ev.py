@@ -57,10 +57,10 @@ BRAIN_PATHS = {
 }
 
 MARKET_MODEL_WEIGHTS = {
-    "PTS": 0.19,
-    "REB": 0.20,
-    "AST": 0.08,
-    "FG3M": 0.03,
+    "PTS": 0.15,
+    "REB": 0.22,
+    "AST": 0.15,
+    "FG3M": 0.12,
 }
 MAX_SHOCK_LOGIT_DIV = 1.35
 
@@ -76,7 +76,7 @@ MARKET_RESIDUAL_TEMP = {
     "PTS": 0.96,
     "REB": 0.98,
     "AST": 0.85,
-    "FG3M": 0.80,
+    "FG3M": 0.85,
 }
 MANIFEST_INTERCEPT_SHRINK = 0.65
 MANIFEST_INTERCEPT_CAP = 0.065
@@ -119,11 +119,20 @@ def build_team_name_lookup() -> dict[str, str]:
     lookup["LA CLIPPERS"] = "LAC"
     lookup["LOS ANGELES CLIPPERS"] = "LAC"
     lookup["LOS ANGELES LAKERS"] = "LAL"
+    lookup["SA SPURS"] = "SAS"
+    lookup["CLE CAVALIERS"] = "CLE"
+    lookup["DEN NUGGETS"] = "DEN"
+    lookup["POR TRAIL BLAZERS"] = "POR"
+    lookup["GS WARRIORS"] = "GSW"
+    lookup["NO PELICANS"] = "NOP"
+    lookup["NY KNICKS"] = "NYK"
+    lookup["OKC THUNDER"] = "OKC"
     return lookup
 
 
 def normalize_market(raw_prop_type: str, include_alternates: bool = False) -> str | None:
     m = re.sub(r"[\s\-]+", "_", str(raw_prop_type).upper().strip())
+    m = re.sub(r"_(?:O/U|OVER/UNDER|OU)$", "", m)
     if "ALTERNATE" in m:
         if not include_alternates:
             return None
@@ -581,6 +590,7 @@ class UnifiedApexEngine:
             "MIN_L3": _safe_float(profile.get("MIN_L3"), _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 20.0))),
             "MIN_L5": _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 20.0)),
             "MIN_L10": _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 20.0)),
+            "MIN_L3_DELTA": _safe_float(profile.get("MIN_L3_DELTA"), _safe_float(profile.get("MIN_L3"), 20.0) - _safe_float(profile.get("MIN_L10"), 20.0)),
             "MIN_STD10": _safe_float(profile.get("MIN_STD_10"), 4.5),
             "MIN_SEASON": _safe_float(profile.get("MIN_STABLE"), _safe_float(profile.get("MIN_L10"), 20.0)),
             "PTS_L5": _safe_float(profile.get("PTS_L5"), pts_sea),
@@ -640,8 +650,12 @@ class UnifiedApexEngine:
             "AST_PCT_PIT": _safe_float(profile.get("AST_PCT_PIT"), 0.145),
             "FG3A_PM_PIT": fg3a_pm,
             "FG3M_EFF_PROJ": round(fg3a_pm * eff_min * fg3_pct, 3),
+            "OREB_SHARE_PIT": _safe_float(profile.get("OREB_SHARE_PIT"), 0.1091),
             "FG3M_SHARE_PIT": _safe_float(profile.get("FG3M_SHARE_PIT"), 0.0923),
             "PTS_3PT_SHARE_PIT": _safe_float(profile.get("PTS_3PT_SHARE_PIT"), 0.300),
+            "PTS_2PT_SHARE_PIT": _safe_float(profile.get("PTS_2PT_SHARE_PIT"), 0.500),
+            "BLK_PM_PIT": _safe_float(profile.get("BLK_PM_PIT"), 0.0200),
+            "AST_TO_PIT": _safe_float(profile.get("AST_TO_PIT"), 1.8000),
             **opp_ctx,
             **opp_all,
         }
@@ -1018,6 +1032,7 @@ class UnifiedApexEngine:
             if is_b2b >= 0.5:
                 triggers.append("B2B")
             gtd_ok = self.allow_gtd or (p_key not in self.gtd_status)
+            min_l3 = _safe_float(profile.get("MIN_L3"), _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 0.0)))
             min_l5 = _safe_float(profile.get("MIN_L5"), _safe_float(profile.get("MIN_STABLE"), 0.0))
             min_l10 = _safe_float(profile.get("MIN_L10"), _safe_float(profile.get("MIN_STABLE"), 0.0))
             min_floor_ok = max(min_l5, min_l10) >= 16.0
@@ -1045,7 +1060,8 @@ class UnifiedApexEngine:
                     or (min_l10 < 20.0 and u_shock_z > 1.10)
                 )
                 over_trap = off["Side"] == "OVER" and (
-                    (u_shock_ratio <= 0.72 and u_shock_z <= -1.00)
+                    (u_shock_ratio <= 0.77 and u_shock_z <= -0.85)
+                    or (u_shock_ratio <= 0.82 and (min_l3 - min_l10) <= -1.5)
                     or (u_shock_z <= -1.35)
                     or (min_l10 < 20.0 and u_shock_z < -1.10)
                 )
@@ -1065,8 +1081,9 @@ class UnifiedApexEngine:
                     and (p_key not in self.min_caps)
                     and (p_key not in self.penalties)
                 )
-                # Dual-market UNDER alignment: both 10-book sharp prior AND executing book must lean UNDER (>=50%)
+                # Dual-market UNDER alignment (>=50%) + sharp-prior floor on OVER (>=48%) to block heavy Vegas fades
                 u_mkt_aligned = (off["Side"] != "UNDER") or (min(off["Prior_Prob_%"], off["NoVig_Prob_%"]) >= 50.0) or (p_key in self.min_caps) or (p_key in self.penalties)
+                o_mkt_aligned = (off["Side"] != "OVER") or (off["Prior_Prob_%"] >= 48.0)
                 # Exclude unverified AST:UNDER from BUY/LEAN in parity with optimize_parlays/final_verdict
                 ast_under_ok = (
                     not (market == "AST" and off["Side"] == "UNDER")
@@ -1079,12 +1096,13 @@ class UnifiedApexEngine:
                     and alpha_ok
                     and vac_under_ok
                     and u_mkt_aligned
+                    and o_mkt_aligned
                     and ast_under_ok
                     and gtd_ok
                     and role_ok
                     and s_ok
                     and gp_prior >= 5.0
-                    and 48.0 <= off["Model_Prob_%"] <= 62.0
+                    and 48.0 <= off["Model_Prob_%"] <= 60.0
                     and off["EV_Edge"] <= self.max_ev
                 )
                 buy_flag = b_gate and off["EV_Edge"] >= req_e and off["EV_Return"] >= 0.020

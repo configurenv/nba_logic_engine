@@ -46,6 +46,7 @@ MIN_FEATURE_COLUMNS = [
     "MIN_L3",
     "MIN_L5",
     "MIN_L10",
+    "MIN_L3_DELTA",
     "MIN_STD10",
     "MIN_SEASON",
     "USG_PCT_STABLE",
@@ -67,6 +68,7 @@ _COMMON_CTX = [
     "MIN_L3",
     "MIN_L5",
     "MIN_L10",
+    "MIN_L3_DELTA",
     "MIN_STD10",
     "MIN_SEASON",
     "MIN_HAT",
@@ -85,7 +87,7 @@ MARKET_FEATURE_COLUMNS = {
         "PTS_PM_PIT", "PTS_RXM_PROJ", "TSA_PM_PIT", "PTS_EFF_PROJ",
         "FGA_L5", "FGA_L10", "FG3A_L5", "FG3A_L10", "FTA_L10",
         "FG3_PCT_PIT", "FG3A_RATE_PIT", "FTA_RATE_PIT", "EFG_DELTA_L5",
-        "Q4_SHOT_SHARE_PIT", "WHISTLE_MULTIPLIER",
+        "Q4_SHOT_SHARE_PIT", "WHISTLE_MULTIPLIER", "AST_TO_PIT",
         "OPP_DEF_RATING", "OPP_PTS_ALLOWED_PG",
     ],
     "AST": _COMMON_CTX + [
@@ -98,8 +100,8 @@ MARKET_FEATURE_COLUMNS = {
     "REB": _COMMON_CTX + [
         "REB_L5", "REB_L10", "REB_STD10", "REB_SEASON",
         "REB_PM_PIT", "REB_RXM_PROJ",
-        "OREB_L10", "DREB_L10", "DREB_SHARE_PIT", "REB_SHARE_PIT",
-        "DREB_PCT_PIT", "REB_PCT_PIT",
+        "OREB_L10", "DREB_L10", "OREB_SHARE_PIT", "DREB_SHARE_PIT", "REB_SHARE_PIT",
+        "DREB_PCT_PIT", "REB_PCT_PIT", "BLK_PM_PIT",
         "PTS_L10", "FGA_L10",
         "OPP_DEF_RATING", "OPP_REB_PCT", "OPP_REB_ALLOWED_PG",
     ],
@@ -107,7 +109,7 @@ MARKET_FEATURE_COLUMNS = {
         "FG3M_L5", "FG3M_L10", "FG3M_STD10", "FG3M_SEASON",
         "FG3M_PM_PIT", "FG3M_RXM_PROJ", "FG3A_PM_PIT", "FG3M_EFF_PROJ",
         "FG3A_L5", "FG3A_L10", "FG3_PCT_PIT", "FG3A_RATE_PIT",
-        "FG3M_SHARE_PIT", "PTS_3PT_SHARE_PIT",
+        "FG3M_SHARE_PIT", "PTS_3PT_SHARE_PIT", "PTS_2PT_SHARE_PIT",
         "FGA_L5", "FGA_L10", "PTS_L10", "AST_L10", "EFG_DELTA_L5",
         "Q4_SHOT_SHARE_PIT", "OPP_DEF_RATING", "OPP_FG3M_ALLOWED_PG",
     ],
@@ -330,7 +332,7 @@ def build_training_matrix() -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    num_cols = ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FG3A", "FTA", "OREB", "DREB", "TOV", "PF", "IS_HOME"]
+    num_cols = ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FG3A", "FTA", "OREB", "DREB", "TOV", "PF", "BLK", "IS_HOME"]
     for col in num_cols:
         if col in logs.columns:
             logs[col] = pd.to_numeric(logs[col], errors="coerce").fillna(0.0)
@@ -426,7 +428,7 @@ def build_training_matrix() -> pd.DataFrame:
         logs = logs.merge(
             tg[[
                 "GAME_ID", "TEAM_ABBREVIATION", "TM_MIN", "TM_USG_DENOM", "TM_FGM",
-                "TM_DREB", "TM_REB", "TM_FG3M", "OPP_OREB_G", "OPP_REB_G", "PIT_PACE", "PIT_NET_RTG",
+                "TM_OREB", "TM_DREB", "TM_REB", "TM_FG3M", "OPP_OREB_G", "OPP_REB_G", "PIT_PACE", "PIT_NET_RTG",
             ]].rename(columns={"PIT_NET_RTG": "TEAM_NET_RTG_PIT"}).drop_duplicates(
                 ["GAME_ID", "TEAM_ABBREVIATION"]
             ),
@@ -478,6 +480,8 @@ def build_training_matrix() -> pd.DataFrame:
             logs["MIN_L3"] = s_grp.transform(lambda s: s.rolling(3, min_periods=1).mean())
         logs[f"{stat}_L5"] = s_grp.transform(lambda s: s.rolling(5, min_periods=1).mean())
         logs[f"{stat}_L10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=1).mean())
+        if stat == "MIN":
+            logs["MIN_L3_DELTA"] = logs["MIN_L3"] - logs["MIN_L10"]
         logs[f"{stat}_STD10"] = s_grp.transform(lambda s: s.rolling(10, min_periods=2).std(ddof=1))
         logs[f"{stat}_SEASON"] = s_grp.transform(lambda s: s.expanding(min_periods=1).mean())
 
@@ -496,6 +500,7 @@ def build_training_matrix() -> pd.DataFrame:
     logs["_TM_MIN_5"] = pd.to_numeric(logs.get("TM_MIN", 240.0), errors="coerce").fillna(240.0) / 5.0
     logs["_TM_USG_DENOM"] = pd.to_numeric(logs.get("TM_USG_DENOM", 111.5), errors="coerce").fillna(111.5)
     logs["_TM_FGM"] = pd.to_numeric(logs.get("TM_FGM", 41.0), errors="coerce").fillna(41.0)
+    logs["_TM_OREB"] = pd.to_numeric(logs.get("TM_OREB", 11.0), errors="coerce").fillna(11.0)
     logs["_TM_DREB"] = pd.to_numeric(logs.get("TM_DREB", 33.0), errors="coerce").fillna(33.0)
     logs["_TM_REB"] = pd.to_numeric(logs.get("TM_REB", 44.0), errors="coerce").fillna(44.0)
     logs["_TM_FG3M"] = pd.to_numeric(logs.get("TM_FG3M", 13.0), errors="coerce").fillna(13.0)
@@ -528,7 +533,9 @@ def build_training_matrix() -> pd.DataFrame:
     fg3m_prior = _prior_exp_sum("FG3M")
     fg3a_prior = _prior_exp_sum("FG3A")
     fga_prior = _prior_exp_sum("FGA")
+    oreb_prior = _prior_exp_sum("OREB")
     dreb_prior = _prior_exp_sum("DREB")
+    tm_oreb_prior = _prior_exp_sum("_TM_OREB")
     tm_dreb_prior = _prior_exp_sum("_TM_DREB")
     tm_reb_prior = _prior_exp_sum("_TM_REB")
     tm_fgm_prior = _prior_exp_sum("_TM_FGM")
@@ -561,8 +568,15 @@ def build_training_matrix() -> pd.DataFrame:
     logs["DREB_PCT_PIT"] = (dreb_prior + 70.0 * 0.150) / (oc_dreb_prior + 70.0)
     logs["REB_PCT_PIT"] = (reb_prior + 100.0 * 0.100) / (oc_reb_prior + 100.0)
     logs["AST_PCT_PIT"] = (ast_prior + 60.0 * 0.145) / (oc_ast_prior + 60.0)
+    blk_prior = _prior_exp_sum("BLK")
+    tov_prior = _prior_exp_sum("TOV")
+    fgm_prior_pit = _prior_exp_sum("FGM")
+    logs["OREB_SHARE_PIT"] = (oreb_prior + 6.0) / (tm_oreb_prior + 55.0)
     logs["FG3M_SHARE_PIT"] = (fg3m_prior + 6.0) / (tm_fg3m_prior + 65.0)
     logs["PTS_3PT_SHARE_PIT"] = (3.0 * fg3m_prior + 15.0 * 0.300) / (pts_prior + 15.0)
+    logs["PTS_2PT_SHARE_PIT"] = (2.0 * np.maximum(0.0, fgm_prior_pit - fg3m_prior) + 15.0 * 0.500) / (pts_prior + 15.0)
+    logs["BLK_PM_PIT"] = (blk_prior + 120.0 * 0.020) / (min_sea + 120.0)
+    logs["AST_TO_PIT"] = (ast_prior + 15.0 * 1.80) / (tov_prior + 15.0)
     logs["EARLY_FOUL_RATE_PIT"] = (ef_prior + 10.0 * 0.060) / (pbp_obs_prior + 10.0)
     logs["Q4_SHOT_SHARE_PIT"] = (q4_shots_prior + 20.0 * 0.240) / (tot_shots_prior + 20.0)
 
@@ -610,8 +624,13 @@ def build_training_matrix() -> pd.DataFrame:
         "DREB_PCT_PIT": 0.150,
         "REB_PCT_PIT": 0.100,
         "AST_PCT_PIT": 0.145,
+        "MIN_L3_DELTA": 0.0,
+        "OREB_SHARE_PIT": 0.1091,
         "FG3M_SHARE_PIT": 0.0923,
         "PTS_3PT_SHARE_PIT": 0.300,
+        "PTS_2PT_SHARE_PIT": 0.500,
+        "BLK_PM_PIT": 0.0200,
+        "AST_TO_PIT": 1.8000,
         "TEAM_VACATED_MIN_PIT": 0.0,
     }
     for col, val in defaults.items():

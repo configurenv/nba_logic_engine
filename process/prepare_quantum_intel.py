@@ -33,11 +33,11 @@ def normalize_name(name: str) -> str:
     return re.sub(r"\s+", " ", ascii_str).strip().upper()
 
 
-def export_team_opponent_allowances(df_logs: pd.DataFrame) -> None:
-    """Computes serving-time Empirical Bayes (k=5) opponent stat allowances matching train_prop_models.py."""
-    req = {"GAME_ID", "GAME_DATE_DT", "TEAM_ABBREVIATION", "OPP_ABBR", "PTS", "REB", "AST", "FG3M"}
+def export_team_opponent_allowances(df_logs: pd.DataFrame) -> dict[str, float]:
+    """Computes serving-time Empirical Bayes (k=5) opponent allowances & team PIT pace matching train_prop_models.py."""
+    req = {"GAME_ID", "GAME_DATE_DT", "TEAM_ABBREVIATION", "OPP_ABBR", "MIN", "PTS", "REB", "AST", "FG3M"}
     if df_logs.empty or not req.issubset(df_logs.columns):
-        return
+        return {}
 
     logs = df_logs.copy()
     logs["GAME_ID"] = logs["GAME_ID"].astype(str).str.strip().str.zfill(10)
@@ -47,6 +47,7 @@ def export_team_opponent_allowances(df_logs: pd.DataFrame) -> None:
     tg = (
         logs.groupby(["GAME_ID", "GAME_DATE_DT", "TEAM_ABBREVIATION", "OPP_ABBR"], as_index=False)
         .agg(
+            TM_MIN=("MIN", "sum"),
             TM_PTS=("PTS", "sum"),
             TM_FGA=("FGA", "sum"),
             TM_FTA=("FTA", "sum"),
@@ -70,16 +71,21 @@ def export_team_opponent_allowances(df_logs: pd.DataFrame) -> None:
     )
     tg = tg.merge(tg_opp, on=["GAME_ID", "OPP_ABBR"], how="left")
     tg["GAME_POSS"] = np.where(pd.notna(tg["OPP_POSS_G"]), 0.5 * (tg["TM_POSS"] + tg["OPP_POSS_G"]), tg["TM_POSS"])
+    tg["GAME_MIN"] = np.clip(tg["TM_MIN"] / 5.0, 48.0, 73.0)
+    tg["GAME_PACE"] = tg["GAME_POSS"] * (48.0 / tg["GAME_MIN"])
     tg["GAME_OFF_RTG"] = 100.0 * (tg["TM_PTS"] / np.maximum(1.0, tg["GAME_POSS"]))
     tg["GAME_DEF_RTG"] = 100.0 * (tg["OPP_PTS_G"].fillna(tg["TM_PTS"]) / np.maximum(1.0, tg["GAME_POSS"]))
     tg["GAME_NET_RTG"] = tg["GAME_OFF_RTG"] - tg["GAME_DEF_RTG"]
 
     eb_k = 5.0
     rows = []
+    team_pace_map: dict[str, float] = {}
     for abbr, grp in tg.groupby("TEAM_ABBREVIATION", sort=True):
         gp = float(len(grp))
         if gp <= 0:
             continue
+        pace_pit = round((float(grp["GAME_PACE"].fillna(99.0).sum()) + eb_k * 99.0) / (gp + eb_k), 3)
+        team_pace_map[abbr] = pace_pit
         rows.append({
             "TEAM_ABBREVIATION": abbr,
             "GP_DEF": int(gp),
@@ -88,11 +94,13 @@ def export_team_opponent_allowances(df_logs: pd.DataFrame) -> None:
             "OPP_AST_ALLOWED_PG": round((float(grp["OPP_AST_G"].fillna(26.0).sum()) + eb_k * 26.0) / (gp + eb_k), 3),
             "OPP_FG3M_ALLOWED_PG": round((float(grp["OPP_FG3M_G"].fillna(13.0).sum()) + eb_k * 13.0) / (gp + eb_k), 3),
             "TEAM_NET_RTG_PIT": round(float(grp["GAME_NET_RTG"].fillna(0.0).sum()) / (gp + eb_k), 3),
+            "TEAM_PACE_PIT": pace_pit,
         })
     if rows:
         out_df = pd.DataFrame(rows).sort_values("TEAM_ABBREVIATION")
         out_df.to_csv(OPP_ALLOW_OUT, index=False, encoding="utf-8-sig")
         print(f"[+] Exported {len(out_df)} team opponent allowance profiles -> {OPP_ALLOW_OUT}")
+    return team_pace_map
 
 
 def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
@@ -109,7 +117,7 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
     df["GAME_DATE_DT"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
     df = df.dropna(subset=["PLAYER_KEY", "GAME_DATE_DT"]).sort_values(["PLAYER_KEY", "GAME_DATE_DT"])
 
-    num_cols = ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FG3A", "FTA", "OREB", "DREB", "TOV", "PF"]
+    num_cols = ["MIN", "PTS", "REB", "AST", "FG3M", "FGM", "FGA", "FG3A", "FTA", "OREB", "DREB", "TOV", "PF", "BLK"]
     for col in num_cols:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
@@ -121,7 +129,7 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
     if "TEAM_ABBREVIATION" in df.columns:
         df["TEAM_ABBREVIATION"] = df["TEAM_ABBREVIATION"].astype(str).str.strip().str.upper()
 
-    export_team_opponent_allowances(df)
+    team_pace_map = export_team_opponent_allowances(df)
 
     if "OPP_ABBR" in df.columns:
         df["OPP_ABBR"] = df["OPP_ABBR"].astype(str).str.strip().str.upper()
@@ -198,6 +206,7 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
                 "MIN_L3": round(float(l3["MIN"].mean()), 2),
                 "MIN_L5": round(float(l5["MIN"].mean()), 2),
                 "MIN_L10": round(float(l10["MIN"].mean()), 2),
+                "MIN_L3_DELTA": round(float(l3["MIN"].mean() - l10["MIN"].mean()), 2),
                 "MIN_SEASON_LOGS": round(float(grp["MIN"].mean()), 4),
                 "PTS_SEASON_LOGS": round(float(grp["PTS"].mean()), 4),
                 "REB_SEASON_LOGS": round(float(grp["REB"].mean()), 4),
@@ -242,11 +251,16 @@ def compute_rolling_game_features(logs_path: Path) -> pd.DataFrame:
                 "DREB_PCT_PIT": round(float((grp["DREB"].sum() + 70.0 * 0.150) / (grp["_OC_DREB_OPP"].sum() + 70.0)), 4),
                 "REB_PCT_PIT": round(float((grp["REB"].sum() + 100.0 * 0.100) / (grp["_OC_REB_OPP"].sum() + 100.0)), 4),
                 "AST_PCT_PIT": round(float((grp["AST"].sum() + 60.0 * 0.145) / (grp["_OC_AST_OPP"].sum() + 60.0)), 4),
+                "OREB_SHARE_PIT": round(float((grp["OREB"].sum() + 6.0) / (grp["TM_OREB"].fillna(11.0).sum() + 55.0)), 4),
                 "FG3M_SHARE_PIT": round(float((grp["FG3M"].sum() + 6.0) / (grp["TM_FG3M"].fillna(13.0).sum() + 65.0)), 4),
                 "PTS_3PT_SHARE_PIT": round(float((3.0 * grp["FG3M"].sum() + 15.0 * 0.300) / (grp["PTS"].sum() + 15.0)), 4),
+                "PTS_2PT_SHARE_PIT": round(float((2.0 * max(0.0, float(grp["FGM"].sum() - grp["FG3M"].sum())) + 15.0 * 0.500) / (grp["PTS"].sum() + 15.0)), 4),
+                "BLK_PM_PIT": round(float((grp["BLK"].sum() + 120.0 * 0.020) / (tot_min + 120.0)), 4),
+                "AST_TO_PIT": round(float((grp["AST"].sum() + 15.0 * 1.80) / (grp["TOV"].sum() + 15.0)), 4),
                 "EFG_PCT_L5": round(efg_l5, 4) if not np.isnan(efg_l5) else np.nan,
                 "EFG_PCT_LOGS": round(efg_sea_logs, 4) if not np.isnan(efg_sea_logs) else np.nan,
                 "WHISTLE_LOGS": whistle_logs,
+                "PACE_LOGS": team_pace_map.get(last_team, np.nan),
             }
         )
 
@@ -365,10 +379,21 @@ def compile_quantum_intel() -> None:
             intel_df[st_col] = pd.to_numeric(intel_df[st_col], errors="coerce").fillna(dflt)
 
     if "USG_LOGS" in intel_df.columns:
-        intel_df["USG_PCT_STABLE"] = pd.to_numeric(intel_df["USG_PCT_STABLE"], errors="coerce").fillna(
+        intel_df["USG_PCT_STABLE"] = (
             pd.to_numeric(intel_df["USG_LOGS"], errors="coerce")
-        ).fillna(0.20)
+            .fillna(pd.to_numeric(intel_df["USG_PCT_STABLE"], errors="coerce"))
+            .fillna(0.20)
+            .round(4)
+        )
         intel_df.drop(columns=["USG_LOGS"], inplace=True)
+    if "PACE_LOGS" in intel_df.columns:
+        intel_df["PACE_STABLE"] = (
+            pd.to_numeric(intel_df["PACE_LOGS"], errors="coerce")
+            .fillna(pd.to_numeric(intel_df["PACE_STABLE"], errors="coerce"))
+            .fillna(99.0)
+            .round(3)
+        )
+        intel_df.drop(columns=["PACE_LOGS"], inplace=True)
     for col_d, val_d in [
         ("PACE_STABLE", 99.0),
         ("PRE_DIST_RATIO", 0.15),
@@ -396,6 +421,7 @@ def compile_quantum_intel() -> None:
     intel_df["MIN_L5"] = intel_df.get("MIN_L5", intel_df["MIN_STABLE"]).fillna(intel_df["MIN_STABLE"])
     intel_df["MIN_L3"] = intel_df.get("MIN_L3", intel_df["MIN_L5"]).fillna(intel_df["MIN_L5"])
     intel_df["MIN_L10"] = intel_df.get("MIN_L10", intel_df["MIN_STABLE"]).fillna(intel_df["MIN_STABLE"])
+    intel_df["MIN_L3_DELTA"] = np.round(intel_df["MIN_L3"] - intel_df["MIN_L10"], 2)
     intel_df["MIN_STD_10"] = np.round(intel_df.get("MIN_STD_10", pd.Series(4.5, index=intel_df.index)).fillna(4.5), 2)
 
     opp_vol_defaults = {
@@ -435,8 +461,12 @@ def compile_quantum_intel() -> None:
         "DREB_PCT_PIT": 0.150,
         "REB_PCT_PIT": 0.100,
         "AST_PCT_PIT": 0.145,
+        "OREB_SHARE_PIT": 0.1091,
         "FG3M_SHARE_PIT": 0.0923,
         "PTS_3PT_SHARE_PIT": 0.300,
+        "PTS_2PT_SHARE_PIT": 0.500,
+        "BLK_PM_PIT": 0.0200,
+        "AST_TO_PIT": 1.8000,
     }
     for col, fallback_val in pit_rate_defaults.items():
         if col not in intel_df.columns:

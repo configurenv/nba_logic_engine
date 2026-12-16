@@ -320,6 +320,7 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                 liq_mult = 0.85 if cons_n == 0 else (1.12 if cons_n < 4 else 1.00)
                 w_eff = round(MARKET_MODEL_WEIGHTS.get(mkt, 0.16) * liq_mult, 4)
                 cal_o = log_odds_pool(raw_cal_o, prior_o, weight_model=w_eff)
+                min_l3 = float(prow.get("MIN_L3", prow["MIN_L5"]))
                 min_l5 = float(prow["MIN_L5"])
                 min_l10 = float(prow["MIN_L10"])
                 usg = float(prow["USG_PCT_STABLE"])
@@ -353,7 +354,8 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                         or (min_l10 < 20.0 and shock_z > 1.10)
                     )
                     over_trap = side_lbl == "OVER" and (
-                        (shock_ratio <= 0.72 and shock_z <= -1.00)
+                        (shock_ratio <= 0.77 and shock_z <= -0.85)
+                        or (shock_ratio <= 0.82 and (min_l3 - min_l10) <= -1.5)
                         or (shock_z <= -1.35)
                         or (min_l10 < 20.0 and shock_z < -1.10)
                     )
@@ -363,9 +365,10 @@ def run_real_sportsbook_replay(df: pd.DataFrame) -> None:
                         (raw_side_p >= 0.52) and (perf_z >= 0.10)
                         and (p_mod >= prior_side_p - 1e-9)
                         and ((side_lbl != "UNDER") or (min(prior_side_p, p_nv) >= 0.500))
+                        and ((side_lbl != "OVER") or (prior_side_p >= 0.480))
                         and ast_under_ok
                         and role_ok and shock_ok and gp_p >= 5.0
-                        and 0.48 <= p_mod <= 0.62 and req_edge <= ev_edge <= 0.10 and ev_ret >= 0.020
+                        and 0.48 <= p_mod <= 0.60 and req_edge <= ev_edge <= 0.10 and ev_ret >= 0.020
                     )
                     offer = {
                         "Side": side_lbl,
