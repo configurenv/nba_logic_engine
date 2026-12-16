@@ -38,7 +38,6 @@ nba_logic_engine/
 │   ├── suggest_win_combos.py            # Ranks high-probability multi-leg combos
 │   ├── top_hit_combos.py                # Ranks top 2- and 3-leg combos by hit rate
 │   ├── test_parlay_scenarios.py         # Stress-tests custom or daily parlays
-│   ├── verify_five_leg_lock.py          # Double-checks a 5-leg slip against projections and injuries
 │   ├── grade_slate.py                   # Grades past picks against actual box scores
 │   ├── walkforward_ou_backtest.py       # Tests the models on past games and saved odds
 │   ├── full_season_backtest.py          # Runs a full-season historical test
