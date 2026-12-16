@@ -54,7 +54,7 @@ nba_logic_engine/
 ```
 ==================================================================================================
 ## Run the full daily pipeline (stats, odds, injuries, refs, and picks):
- python run_pipeline.py --date YYYY-MM-DD
+    python run_pipeline.py --date YYYY-MM-DD
 
 ## Retrain the models before running today's picks:
     python run_pipeline.py --retrain --date YYYY-MM-DD
@@ -77,4 +77,11 @@ nba_logic_engine/
 ## Post today's briefing to Discord:
     python ingestion/notify_discord_parlays.py --date YYYY-MM-DD
 ==================================================================================================
+```
+```
+---
+
+## Disclaimer
+
+This project is for educational, research, and entertainment purposes only and is not financial or betting advice. Sports are unpredictable, and no model or projection is guaranteed to be right. Use this tool at your own risk. not responsible or liable for any financial losses or decisions made using this project. Please play responsibly.
 ```
